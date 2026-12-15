@@ -44,6 +44,7 @@ Run from the project root::
 
 import argparse
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -115,7 +116,7 @@ PATIENCE = 20
 
 
 class Joints:
-    """The stored joints of one manifest, ready to be turned into inputs.
+    """The stored joints of a set of frames, ready to be turned into inputs.
 
     Positions are measured from the midpoint of the shoulders and in units of
     the torso, the distance from that midpoint to the midpoint of the hips. That
@@ -132,24 +133,27 @@ class Joints:
     twenty-four.
     """
 
-    def __init__(self, manifest_name: str):
-        """Load and normalise the joints stored for a manifest.
+    def __init__(self, rows: pd.DataFrame, stored: Mapping[str, np.ndarray], name: str):
+        """Normalise the joints stored for a set of frames.
 
         Args:
-            manifest_name: File name under ``data/manifests/``.
+            rows: One row per stored frame, with ``path``, ``video_id`` and
+                ``frame_number``, in the order the stored arrays follow.
+            stored: What the extraction wrote for those frames, as
+                ``pose_keypoints.py`` writes it: at least ``image``, ``path``
+                and ``names``.
+            name: What the frames are, for the errors.
 
         Raises:
-            RuntimeError: If the stored file does not match the manifest row for
-                row, or names the joints differently.
+            RuntimeError: If the stored arrays do not match the rows row for
+                row, or name the joints differently.
         """
-        manifest = pd.read_csv(PROJECT_ROOT / "data/manifests" / manifest_name)
-        with np.load(KEYPOINTS_DIR / f"{Path(manifest_name).stem}.npz") as stored:
-            if list(stored["path"]) != manifest["path"].tolist():
-                raise RuntimeError(f"{manifest_name}: keypoints not aligned with rows")
-            names = tuple(stored["names"][list(JOINTS)])
-            if names != JOINT_NAMES:
-                raise RuntimeError(f"{manifest_name}: joints are named {names}")
-            image = stored["image"][:, list(JOINTS)]
+        if list(stored["path"]) != rows["path"].tolist():
+            raise RuntimeError(f"{name}: keypoints not aligned with rows")
+        names = tuple(stored["names"][list(JOINTS)])
+        if names != JOINT_NAMES:
+            raise RuntimeError(f"{name}: joints are named {names}")
+        image = stored["image"][:, list(JOINTS)]
 
         xy = image[..., :2]
         shoulders = xy[:, 0:2].mean(axis=1)
@@ -157,7 +161,7 @@ class Joints:
         torso = np.linalg.norm(shoulders - hips, axis=1)
         self.position = (xy - shoulders[:, None]) / torso[:, None, None]
         self.visibility = image[..., 3]
-        earlier, later = interval_ends(manifest)
+        earlier, later = interval_ends(rows)
         self.motion = self.position[later] - self.position[earlier]
         # A frame without a person has no joints; a motion measured against
         # such a frame has none either, but the position of the frame itself
@@ -166,10 +170,24 @@ class Joints:
         self.found_interval = self.found & self.found[earlier] & self.found[later]
         # Paths repeat where a short clip rounded two samples onto one frame;
         # either row holds the same frame's joints.
-        self.row_of = dict(zip(manifest["path"], range(len(manifest)), strict=True))
+        self.row_of = dict(zip(rows["path"], range(len(rows)), strict=True))
+
+    @classmethod
+    def of_manifest(cls, manifest_name: str) -> "Joints":
+        """Load the joints the extraction stored for one of the dataset's manifests.
+
+        Args:
+            manifest_name: File name under ``data/manifests/``.
+
+        Returns:
+            The manifest's joints, normalised.
+        """
+        manifest = pd.read_csv(PROJECT_ROOT / "data/manifests" / manifest_name)
+        with np.load(KEYPOINTS_DIR / f"{Path(manifest_name).stem}.npz") as stored:
+            return cls(manifest, stored, manifest_name)
 
     def rows(self, paths: pd.Series) -> np.ndarray:
-        """Positions in this manifest of the frames at the given paths."""
+        """Positions among these frames of the frames at the given paths."""
         return np.array([self.row_of[path] for path in paths])
 
     def usable(self, rows: np.ndarray, kind: str) -> np.ndarray:
@@ -310,7 +328,8 @@ def train(kind: str, seed: int, max_epochs: int = MAX_EPOCHS) -> JointClassifier
     """
     torch.manual_seed(seed)
     flips = np.random.default_rng(seed)
-    gestures, idle = Joints(GESTURE_MANIFEST), Joints(IDLE_MANIFEST)
+    gestures = Joints.of_manifest(GESTURE_MANIFEST)
+    idle = Joints.of_manifest(IDLE_MANIFEST)
     rows, validation_rows = training_rows(seed)
 
     # Every training row's input, unmirrored, and whether it has one. The two
@@ -418,13 +437,58 @@ def train(kind: str, seed: int, max_epochs: int = MAX_EPOCHS) -> JointClassifier
     return model
 
 
+def load_classifier(checkpoint: Path, kind: str) -> JointClassifier:
+    """Rebuild a trained classifier from the file training saved, ready to score.
+
+    Args:
+        checkpoint: The saved weights, which carry the standardisation too.
+        kind: The input it was trained on, a key of ``INPUTS``. It fixes the
+            width of the first layer, so a file trained on another input is
+            refused rather than read.
+
+    Returns:
+        The classifier, in evaluation mode, on the CPU.
+    """
+    model = JointClassifier(width(kind), IDLE_LABEL + 1)
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    return model.eval()
+
+
+def joint_logits(
+    model: JointClassifier, joints: Joints, rows: pd.DataFrame, kind: str
+) -> torch.Tensor:
+    """Score every frame from its joints.
+
+    A frame without what the input needs, a person or the previous stored frame
+    of one, gets no score from the model and is left at zero, which is the
+    uniform distribution once turned into probabilities. It adds the same amount
+    to every class of its video's sum, so the video's decision is the one the
+    other frames make. As a frame it is a tie, and a reading that breaks ties
+    by taking the first class counts it for the first gesture.
+
+    Args:
+        model: The trained classifier.
+        joints: The stored joints the frames are looked up in.
+        rows: The frames to score, with ``path``.
+        kind: The input the classifier reads, a key of ``INPUTS``.
+
+    Returns:
+        One row of logits per frame, for the gestures and the idle class.
+    """
+    source = joints.rows(rows["path"])
+    usable = joints.usable(source, kind)
+    logits = torch.zeros(len(rows), IDLE_LABEL + 1)
+    with torch.no_grad():
+        logits[torch.as_tensor(usable)] = model(
+            torch.as_tensor(inputs(joints, source[usable], kind))
+        )
+    return logits
+
+
 def score(model: JointClassifier, kind: str, name: str) -> None:
     """Write the probability tables for every split an appearance cell is read on.
 
-    A frame without a person gets no score from the model and is written with
-    the uniform distribution: it adds the same amount to every class of its
-    video's sum, so the video's decision is the one the other frames make, and
-    as a frame it counts as a miss.
+    A frame without a person is scored as ``joint_logits`` says.
 
     Args:
         model: The trained classifier.
@@ -434,7 +498,7 @@ def score(model: JointClassifier, kind: str, name: str) -> None:
     class_names = with_idle_class(
         load_class_names(PROJECT_ROOT / "data" / "class_dict.json")
     )
-    gestures = Joints(GESTURE_MANIFEST)
+    gestures = Joints.of_manifest(GESTURE_MANIFEST)
     _, validation_rows = split_by_scene(
         pd.read_csv(PROJECT_ROOT / "data/manifests" / GESTURE_MANIFEST)
     )
@@ -443,7 +507,7 @@ def score(model: JointClassifier, kind: str, name: str) -> None:
         splits.append(
             (
                 Path(manifest_name).stem,
-                Joints(manifest_name),
+                Joints.of_manifest(manifest_name),
                 pd.read_csv(PROJECT_ROOT / "data/manifests" / manifest_name),
             )
         )
@@ -451,13 +515,8 @@ def score(model: JointClassifier, kind: str, name: str) -> None:
     model.eval()
     PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
     for split, joints, rows in splits:
-        source = joints.rows(rows["path"])
-        usable = joints.usable(source, kind)
-        logits = torch.zeros(len(rows), IDLE_LABEL + 1)
-        with torch.no_grad():
-            logits[torch.as_tensor(usable)] = model(
-                torch.as_tensor(inputs(joints, source[usable], kind))
-            )
+        usable = joints.usable(joints.rows(rows["path"]), kind)
+        logits = joint_logits(model, joints, rows, kind)
         table = probability_table(logits, rows["video_id"].tolist(), rows, class_names)
         output = PREDICTIONS_DIR / f"{name}__{split}.csv"
         table.to_csv(output, index=False)
