@@ -32,9 +32,16 @@ The work is split into blocks that are written as they finish, so a run that
 stops can be started again and picks up where it was; the blocks are merged
 once a manifest is complete.
 
+The program that scores chosen videos needs the same thing of the frames it
+prepares, which no manifest lists: each video has a file of rows of its own.
+Given those files, the detector runs on the frames each one lists, in a single
+process, and stores the joints of each video in a file of the same kind, at the
+place the program names. A video is short, so there is nothing to resume.
+
 Run it in the pose environment, from the project root::
 
     .venv-pose/bin/python src/pose_keypoints.py
+    .venv-pose/bin/python src/pose_keypoints.py --rows a.csv --joints a.npz
 """
 
 import argparse
@@ -86,11 +93,14 @@ def start_worker() -> None:
     detector = make_detector()
 
 
-def detect_block(paths: list[str]) -> tuple[np.ndarray, np.ndarray]:
+def detect_block(
+    paths: list[str], root: Path = PROJECT_ROOT
+) -> tuple[np.ndarray, np.ndarray]:
     """Run the detector on a block of frames.
 
     Args:
-        paths: Frame paths relative to the project root.
+        paths: Frame paths relative to ``root``.
+        root: The directory the paths are relative to.
 
     Returns:
         The image landmarks and the world landmarks, NaN where no person was
@@ -103,7 +113,7 @@ def detect_block(paths: list[str]) -> tuple[np.ndarray, np.ndarray]:
     image = np.full((len(paths), LANDMARKS, 4), np.nan, dtype=np.float32)
     world = np.full((len(paths), LANDMARKS, 3), np.nan, dtype=np.float32)
     for index, path in enumerate(paths):
-        frame = cv2.imread(str(PROJECT_ROOT / path))
+        frame = cv2.imread(str(root / path))
         if frame is None:
             raise FileNotFoundError(path)
         # The detector expects RGB; OpenCV reads BGR.
@@ -184,17 +194,53 @@ def extract_manifest(name: str, pool: ProcessPoolExecutor) -> Path:
     if len(image) != len(manifest):
         raise RuntimeError(f"{name}: {len(image)} rows for {len(manifest)} frames")
 
-    np.savez_compressed(
-        output,
-        image=image,
-        world=world,
-        path=np.array(paths),
-        names=landmark_names(),
-        complexity=np.array(MODEL_COMPLEXITY),
-    )
+    save_joints(output, image, world, paths)
     shutil.rmtree(parts)
     report(name, image)
     return output
+
+
+def save_joints(
+    output: Path, image: np.ndarray, world: np.ndarray, paths: list[str]
+) -> None:
+    """Store a set of frames' joints in the one format every reader expects.
+
+    Written aside and moved into place, so a file that is there is whole: one
+    cut short would otherwise be read as frames without a person.
+
+    Args:
+        output: Where the file goes.
+        image: The image landmarks, row for row with ``paths``.
+        world: The world landmarks, the same.
+        paths: The frames' paths, kept so a reader can check the alignment.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(f"{output.name}.partial")
+    # A handle rather than a name: given a name, numpy would add its own suffix.
+    with open(partial, "wb") as handle:
+        np.savez_compressed(
+            handle,
+            image=image,
+            world=world,
+            path=np.array(paths),
+            names=landmark_names(),
+            complexity=np.array(MODEL_COMPLEXITY),
+        )
+    partial.replace(output)
+
+
+def detect_listed(rows_file: Path, output: Path, root: Path = PROJECT_ROOT) -> None:
+    """Find the joints in every frame a file of rows lists, and store them.
+
+    Args:
+        rows_file: A table with a ``path`` column, one row per frame, as the
+            program's frame cache writes them.
+        output: Where the joints go, row for row with the table.
+        root: The directory the table's paths are relative to.
+    """
+    paths = pd.read_csv(rows_file, keep_default_na=False)["path"].tolist()
+    image, world = detect_block(paths, root)
+    save_joints(output, image, world, paths)
 
 
 def report(name: str, image: np.ndarray) -> None:
@@ -215,13 +261,14 @@ def report(name: str, image: np.ndarray) -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command line: which manifests, and how many workers.
+    """Parse the command line: which manifests and how many workers, or which rows.
 
     Args:
         argv: Arguments to parse, or ``None`` for the process's own.
 
     Returns:
-        A namespace with ``manifest`` and ``workers``.
+        A namespace with ``manifest``, ``workers``, ``rows``, ``joints`` and
+        ``root``.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -236,11 +283,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=WORKERS,
         help="detector processes to run at once",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--rows",
+        nargs="+",
+        type=Path,
+        help="row files of prepared frames, in place of the manifests",
+    )
+    parser.add_argument(
+        "--joints",
+        nargs="+",
+        type=Path,
+        help="where each row file's joints go, one per row file, in order",
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=PROJECT_ROOT,
+        help="what the row files' paths are relative to",
+    )
+    args = parser.parse_args(argv)
+    if (args.rows is None) != (args.joints is None) or (
+        args.rows is not None and len(args.rows) != len(args.joints)
+    ):
+        parser.error("--rows and --joints go together, one joints file per row file")
+    return args
 
 
-if __name__ == "__main__":
-    args = parse_args()
+def detect_rows(args: argparse.Namespace) -> None:
+    """Find the joints for each row file named, telling the caller after each.
+
+    One line per file, ``done/total``, is what the caller follows the work by.
+    """
+    start_worker()
+    for done, (rows_file, output) in enumerate(
+        zip(args.rows, args.joints, strict=True), 1
+    ):
+        detect_listed(rows_file, output, args.root)
+        print(f"{done}/{len(args.rows)}", flush=True)
+
+
+def extract_manifests(args: argparse.Namespace) -> None:
+    """Find the joints for every frame of each manifest named, in parallel."""
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
     start_time = time.perf_counter()
     with ProcessPoolExecutor(
@@ -252,3 +335,11 @@ if __name__ == "__main__":
             extract_manifest(name, pool)
     print(f"\ntime taken: {(time.perf_counter() - start_time) / 60:.1f} min")
     print(f"keypoints written to {OUTPUT_DIRECTORY}")
+
+
+if __name__ == "__main__":
+    arguments = parse_args()
+    if arguments.rows is not None:
+        detect_rows(arguments)
+    else:
+        extract_manifests(arguments)

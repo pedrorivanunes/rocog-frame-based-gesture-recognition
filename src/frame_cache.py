@@ -187,6 +187,35 @@ def prepare(
     return sampled, window
 
 
+def rows_file(
+    source: VideoSource,
+    kind: str = "sampled",
+    size: int = FRAME_SIZE,
+    root: Path = PROJECT_ROOT,
+) -> Path:
+    """Where the rows of one kind are kept for a video, whether or not yet there.
+
+    Args:
+        source: The video.
+        kind: ``"sampled"`` for the two dozen frames scored, ``"dense"`` for
+            every frame of the gesture window.
+        size: Side the frames are stored at.
+        root: Directory the cache lives under.
+
+    Returns:
+        The path of the row file.
+    """
+    sized = Path() if size == FRAME_SIZE else Path(str(size))
+    return (
+        root
+        / CACHE_DIR
+        / "manifests"
+        / sized
+        / source.domain
+        / f"{cache_key(source)}_{kind}.csv"
+    )
+
+
 def _cached_rows(
     source: VideoSource,
     class_names: dict[int, str],
@@ -205,9 +234,7 @@ def _cached_rows(
     """
     key = cache_key(source)
     sized = Path() if size == FRAME_SIZE else Path(str(size))
-    rows_path = (
-        root / CACHE_DIR / "manifests" / sized / source.domain / f"{key}_{kind}.csv"
-    )
+    rows_path = rows_file(source, kind, size, root)
     if rows_path.exists():
         return pd.read_csv(rows_path, keep_default_na=False)
 
