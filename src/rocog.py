@@ -775,11 +775,14 @@ def main(argv: list[str] | None = None) -> None:
     started = time.perf_counter()
     with Progress(console=console, transient=True) as progress:
         frames = progress.add_task("preparing frames", total=len(selection.sources))
+        joints = progress.add_task("finding joints", total=None, visible=False)
         runs = progress.add_task("scoring", total=None, visible=False)
 
         def told(stage: str, done: int, total: int) -> None:
             if stage == "frames":
                 progress.update(frames, completed=done, total=total)
+            elif stage == "joints":
+                progress.update(joints, completed=done, total=total, visible=True)
             else:
                 progress.update(
                     runs,
@@ -792,8 +795,20 @@ def main(argv: list[str] | None = None) -> None:
         rows, dense = scoring.prepare_videos(
             selection.sources, class_names, bool(configuration.spacings), told
         )
+        found = (
+            scoring.prepare_joints(selection.sources, told)
+            if configuration.network is None
+            else None
+        )
         scored = scoring.score(
-            configuration, rows, dense, device, class_names, lengths, told
+            configuration,
+            rows,
+            dense,
+            device,
+            class_names,
+            lengths,
+            told,
+            joints=found,
         )
     outcome = evaluate(
         configuration,

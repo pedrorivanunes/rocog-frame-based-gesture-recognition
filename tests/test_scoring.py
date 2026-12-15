@@ -10,9 +10,11 @@ import scoring
 from catalog import find
 from evaluation import load_scorer
 from frame_cache import VideoSource
+from joint_cache import pose_environment
 from model import build_model, insert_temporal_shift
+from pose_train import JOINT_NAMES, JOINTS, JointClassifier, width
 from readings import stored_table
-from scoring import prepare_videos, score, seeds_scored, why_not
+from scoring import prepare_joints, prepare_videos, score, seeds_scored, why_not
 
 CPU = torch.device("cpu")
 NAMES = {
@@ -67,7 +69,6 @@ def test_a_configuration_that_cannot_run_here_says_why(tmp_path):
     frames = find("mobilenet-v3-small-frames")
     prior = find("mobilenet-v3-small-prior")
 
-    assert "environment of its own" in why_not(find("pose"), checkpoints, predictions)
     assert "none of its checkpoints" in why_not(frames, checkpoints, predictions)
     checkpoints.mkdir()
     (checkpoints / f"{frames.stem}_s1.pt").touch()
@@ -205,3 +206,105 @@ def test_a_corrected_configuration_carries_the_marginal_stored_for_it(tmp_path, 
 
     assert scored.marginals[0][0] == pytest.approx(0.3)
     assert len(scored.tables[0]) == 48
+
+
+def test_the_pose_configuration_needs_the_detector_environment(tmp_path):
+    checkpoints = tmp_path / "checkpoints"
+    pose = find("pose")
+    absent = tmp_path / "absent" / "python"
+    present = tmp_path / "bin" / "python"
+    present.parent.mkdir()
+    present.touch()
+
+    assert "none of its checkpoints" in why_not(pose, checkpoints, python=present)
+    checkpoints.mkdir()
+    (checkpoints / f"{pose.stem}_s0.pt").touch()
+    assert "environment of its own" in why_not(pose, checkpoints, python=absent)
+    assert why_not(pose, checkpoints, python=present) is None
+
+
+def stored_joints(rows, without_person: str) -> dict[str, np.ndarray]:
+    """Joints as the detector stores them, a body in every frame but one video's."""
+    rng = np.random.default_rng(0)
+    image = rng.uniform(0.2, 0.8, (len(rows), 33, 4)).astype(np.float32)
+    image[(rows["video_id"] == without_person).to_numpy()] = np.nan
+    names = np.array([f"OTHER_{index}" for index in range(33)], dtype=object)
+    names[list(JOINTS)] = JOINT_NAMES
+    return {
+        "image": image,
+        "path": rows["path"].to_numpy().astype(str),
+        "names": names.astype(str),
+    }
+
+
+def save_classifiers(folder: Path, stem: str, seeds: tuple[int, ...]) -> None:
+    """Joint classifiers as training leaves them, with weights nobody trained."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for seed in seeds:
+        torch.manual_seed(seed)
+        classifier = JointClassifier(width("motion"), 8)
+        torch.save(classifier.state_dict(), folder / f"{stem}_s{seed}.pt")
+
+
+def test_the_pose_configuration_scores_the_joints_in_the_frames(tmp_path, videos):
+    entry = find("pose")
+    save_classifiers(tmp_path / "checkpoints", entry.stem, (0, 1))
+    rows, _ = prepare_videos(videos, NAMES, dense=False, root=tmp_path)
+    nobody = rows["video_id"].iloc[-1]
+    told = []
+
+    scored = score(
+        entry,
+        rows,
+        None,
+        CPU,
+        NAMES,
+        progress=lambda *step: told.append(step),
+        root=tmp_path,
+        checkpoints=tmp_path / "checkpoints",
+        joints=stored_joints(rows, nobody),
+    )
+
+    assert seeds_scored(scored) == [0, 1]
+    table = scored.tables[0]
+    assert len(table) == 48
+    probabilities = table.filter(like="p_")
+    assert probabilities.columns[-1] == "p_Idle"
+    assert np.allclose(probabilities.sum(axis=1), 1, atol=1e-5)
+    # A video where the detector found nobody adds the same to every class.
+    empty = (table["video_id"] == nobody).to_numpy()
+    assert np.allclose(probabilities[empty], 1 / 8)
+    assert not np.allclose(probabilities[~empty], 1 / 8)
+    assert not scored.tables[0].equals(scored.tables[1])
+    assert told == [("run 0", 1, 2), ("run 1", 2, 2)]
+    assert not scored.lengths and not scored.marginals
+
+
+def test_the_pose_configuration_will_not_score_without_joints(tmp_path, videos):
+    entry = find("pose")
+    save_classifiers(tmp_path / "checkpoints", entry.stem, (0,))
+    rows, _ = prepare_videos(videos, NAMES, dense=False, root=tmp_path)
+
+    with pytest.raises(ValueError, match="prepare them first"):
+        score(
+            entry,
+            rows,
+            None,
+            CPU,
+            NAMES,
+            root=tmp_path,
+            checkpoints=tmp_path / "checkpoints",
+        )
+
+
+@pytest.mark.skipif(
+    not pose_environment(), reason="the pose environment is not set up here"
+)
+def test_the_joints_of_every_chosen_video_line_up_with_its_rows(tmp_path, videos):
+    rows, _ = prepare_videos(videos, NAMES, dense=False, root=tmp_path)
+    told = []
+
+    joints = prepare_joints(videos, lambda *step: told.append(step), root=tmp_path)
+
+    assert joints["path"].tolist() == rows["path"].tolist()
+    assert told == [("joints", 1, 2), ("joints", 2, 2)]
