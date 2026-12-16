@@ -2,7 +2,8 @@
 
 Loads frames through the extraction manifest, fine-tunes ImageNet weights on the
 seven gesture classes, keeps the checkpoint that validates best, and stops once
-validation has stopped improving.
+validation has stopped improving. Every epoch's rate, losses and validation
+accuracy are kept in a history file beside the run's other results.
 """
 
 import argparse
@@ -62,6 +63,14 @@ from splits import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+HISTORY_DIR = PROJECT_ROOT / "data/history"
+HISTORY_COLUMNS = (
+    "epoch",
+    "lr",
+    "train_loss",
+    "validation_loss",
+    "validation_accuracy",
+)
 BATCH_SIZE = 64
 FRAMES_PER_EPOCH = 8
 
@@ -843,6 +852,36 @@ def save_atomically(state: dict, path: Path) -> None:
     beside.replace(path)
 
 
+def record_epoch(path: Path, row: dict) -> None:
+    """Add one epoch to a run's history, so that the file is always whole.
+
+    The history is what an epoch is later chosen from, so it keeps every digit
+    the run measured rather than the rounding the console prints. Each call
+    rewrites the file beside itself and swaps it in, for the reason
+    ``save_atomically`` gives.
+
+    Rows from this epoch on are dropped before the new one is added. That one
+    rule covers the three ways a history meets an epoch it already has: a run
+    resumed after a crash that came between writing this row and recording the
+    epoch as done repeats the epoch, and its row replaces the earlier one; a
+    run starting over under the same name meets the first epoch of the old one,
+    and the old history goes; and a shorter run under an old name never leaves
+    the old run's later epochs behind.
+
+    Args:
+        path: The run's history file. Created, with its directory, if missing.
+        row: One value for each of ``HISTORY_COLUMNS``. The accuracy is a
+            fraction, as ``frame_metrics`` returns it.
+    """
+    earlier = pd.read_csv(path).to_dict("records") if path.exists() else []
+    kept = [past for past in earlier if past["epoch"] < row["epoch"]]
+    history = pd.DataFrame(kept + [row], columns=list(HISTORY_COLUMNS))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    beside = path.with_suffix(".partial")
+    history.to_csv(beside, index=False)
+    beside.replace(path)
+
+
 def save_progress(
     path: Path,
     epochs_done: int,
@@ -1167,6 +1206,7 @@ if __name__ == "__main__":
         f"({len(eval_manifest) / len(manifest):.1%} of frames)"
     )
     best_name = checkpoint_name(args.checkpoint_name, args.seed)
+    history_path = HISTORY_DIR / f"{Path(best_name).stem}.csv"
     schedule = (
         f"cosine over {args.cosine_epochs} epochs"
         if args.lr_schedule == "cosine"
@@ -1188,6 +1228,7 @@ if __name__ == "__main__":
         f"patience {args.patience}  workers {args.num_workers}  ->  "
         f"checkpoints/{best_name}"
         f"{'  (+ one per epoch)' if args.save_every_epoch else ''}"
+        f"  history {history_path.relative_to(PROJECT_ROOT)}"
     )
 
     train_loader, eval_loader = build_loaders(
@@ -1296,8 +1337,19 @@ if __name__ == "__main__":
                 / checkpoint_name(args.checkpoint_name, args.seed, epoch + 1),
             )
 
+        record_epoch(
+            history_path,
+            {
+                "epoch": epoch + 1,
+                "lr": rate,
+                "train_loss": loss,
+                "validation_loss": eval_loss,
+                "validation_accuracy": eval_accuracy,
+            },
+        )
+
         # Last, so that progress is only claimed for an epoch whose checkpoint
-        # is already on disk.
+        # and history row are already on disk.
         save_progress(
             progress_path,
             epoch + 1,

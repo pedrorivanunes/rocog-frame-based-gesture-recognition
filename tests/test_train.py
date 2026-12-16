@@ -8,6 +8,7 @@ from dataset import ClipSampler, SegmentSampler
 from manifest import IDLE_LABEL
 from model import freeze
 from train import (
+    HISTORY_COLUMNS,
     EarlyStopping,
     build_criteria,
     build_loaders,
@@ -15,6 +16,7 @@ from train import (
     epoch_learning_rate,
     load_progress,
     parse_args,
+    record_epoch,
     save_atomically,
     save_progress,
     train_one_epoch,
@@ -260,6 +262,63 @@ def test_a_schedule_that_is_not_defined_is_refused():
 def test_the_cosine_without_its_length_is_refused():
     with pytest.raises(ValueError, match="epoch count"):
         epoch_learning_rate(1e-4, 1, "cosine")
+
+
+def history_row(epoch: int, accuracy: float = 0.5) -> dict:
+    """One epoch's entry, with the accuracy the only value a test varies."""
+    return {
+        "epoch": epoch,
+        "lr": 1e-4,
+        "train_loss": 0.9,
+        "validation_loss": 1.1,
+        "validation_accuracy": accuracy,
+    }
+
+
+def test_each_epoch_adds_one_row_to_the_history(tmp_path):
+    path = tmp_path / "history" / "run_s0.csv"
+    for epoch in (1, 2, 3):
+        record_epoch(path, history_row(epoch))
+
+    history = pd.read_csv(path)
+
+    assert list(history.columns) == list(HISTORY_COLUMNS)
+    assert history["epoch"].tolist() == [1, 2, 3]
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_the_history_keeps_every_digit_the_run_measured(tmp_path):
+    """The rule that picks an epoch compares steps finer than the console shows."""
+    path = tmp_path / "run_s0.csv"
+    accuracy = 0.7345678901234567
+
+    record_epoch(path, history_row(1, accuracy))
+
+    assert pd.read_csv(path)["validation_accuracy"].iloc[0] == accuracy
+
+
+def test_an_epoch_repeated_after_a_crash_replaces_its_row(tmp_path):
+    path = tmp_path / "run_s0.csv"
+    for epoch in (1, 2, 3):
+        record_epoch(path, history_row(epoch))
+
+    record_epoch(path, history_row(3, accuracy=0.8))
+
+    history = pd.read_csv(path)
+    assert history["epoch"].tolist() == [1, 2, 3]
+    assert history["validation_accuracy"].iloc[-1] == 0.8
+
+
+def test_a_run_starting_over_leaves_nothing_of_the_old_history(tmp_path):
+    path = tmp_path / "run_s0.csv"
+    for epoch in range(1, 21):
+        record_epoch(path, history_row(epoch))
+
+    record_epoch(path, history_row(1, accuracy=0.3))
+
+    history = pd.read_csv(path)
+    assert history["epoch"].tolist() == [1]
+    assert history["validation_accuracy"].iloc[0] == 0.3
 
 
 def test_progress_from_a_run_on_another_schedule_is_refused(tmp_path):
