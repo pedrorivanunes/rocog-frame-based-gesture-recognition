@@ -12,6 +12,7 @@ from train import (
     build_criteria,
     build_loaders,
     checkpoint_name,
+    epoch_learning_rate,
     load_progress,
     parse_args,
     save_atomically,
@@ -192,6 +193,84 @@ def test_parse_args_overrides_the_epoch_budget_and_the_checkpoint():
 
     assert args.max_epochs == 5
     assert args.checkpoint_name == "es_none.pt"
+
+
+def test_the_standard_run_holds_the_rate_constant():
+    args = parse_args([])
+
+    assert args.lr_schedule == "constant"
+    assert args.cosine_epochs is None
+
+
+def test_a_cosine_is_drawn_over_the_epoch_budget_unless_told_otherwise():
+    cosine = ["--lr-schedule", "cosine"]
+
+    assert parse_args(cosine + ["--max-epochs", "20"]).cosine_epochs == 20
+    longer = parse_args(cosine + ["--max-epochs", "5", "--cosine-epochs", "20"])
+    assert longer.cosine_epochs == 20
+
+
+def test_a_cosine_length_without_the_cosine_is_refused():
+    with pytest.raises(SystemExit):
+        parse_args(["--cosine-epochs", "20"])
+
+
+def test_a_cosine_shorter_than_the_run_is_refused():
+    """Past its end the cosine climbs back up, which no schedule here intends."""
+    with pytest.raises(SystemExit):
+        parse_args(
+            ["--lr-schedule", "cosine", "--max-epochs", "20", "--cosine-epochs", "10"]
+        )
+
+
+def test_a_constant_schedule_trains_every_epoch_at_the_given_rate():
+    assert {epoch_learning_rate(3e-4, epoch) for epoch in range(1, 21)} == {3e-4}
+
+
+def test_the_cosine_starts_at_the_given_rate_and_halves_at_the_middle():
+    rates = [epoch_learning_rate(1e-4, epoch, "cosine", 20) for epoch in range(1, 21)]
+
+    assert rates[0] == 1e-4
+    assert rates[10] == pytest.approx(0.5e-4)
+    steps = zip(rates, rates[1:], strict=False)
+    assert all(later < earlier for earlier, later in steps)
+    assert 0 < rates[-1] < 0.01 * 1e-4
+
+
+def test_a_run_cut_short_steps_as_the_start_of_the_full_schedule():
+    """The final seeds train only to the chosen epoch, on the searched schedule."""
+    full = [epoch_learning_rate(1e-4, epoch, "cosine", 20) for epoch in range(1, 21)]
+
+    cut = parse_args(
+        ["--lr-schedule", "cosine", "--max-epochs", "6", "--cosine-epochs", "20"]
+    )
+    steps = [
+        epoch_learning_rate(cut.lr, epoch, cut.lr_schedule, cut.cosine_epochs)
+        for epoch in range(1, cut.max_epochs + 1)
+    ]
+
+    assert steps == full[:6]
+
+
+def test_a_schedule_that_is_not_defined_is_refused():
+    with pytest.raises(ValueError, match="no schedule"):
+        epoch_learning_rate(1e-4, 1, "step")
+
+
+def test_the_cosine_without_its_length_is_refused():
+    with pytest.raises(ValueError, match="epoch count"):
+        epoch_learning_rate(1e-4, 1, "cosine")
+
+
+def test_progress_from_a_run_on_another_schedule_is_refused(tmp_path):
+    """A cosine run resumed as a constant one would train two schedules as one."""
+    path = tmp_path / "run_progress.pt"
+    model, optimizer, stopper, sampler = resumable()
+    cosine = parse_args(["--lr-schedule", "cosine"])
+    save_progress(path, 3, model, optimizer, stopper, sampler, cosine)
+
+    with pytest.raises(RuntimeError, match="different .*lr_schedule"):
+        load_progress(path, model, optimizer, stopper, sampler, parse_args([]))
 
 
 def test_the_first_epoch_is_always_the_best_so_far():

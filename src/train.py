@@ -6,6 +6,7 @@ validation has stopped improving.
 """
 
 import argparse
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -72,6 +73,7 @@ FRAMES_PER_EPOCH = 8
 # as everywhere else, so that the draw can move between epochs.
 IDLE_FRAMES_PER_EPOCH = 1
 LEARNING_RATE = 1e-4
+LR_SCHEDULES = ("constant", "cosine")
 
 # Defaults for the options parse_args exposes, so an argument-free run is the
 # standard run.
@@ -85,6 +87,7 @@ PATIENCE = 3
 # incomparable to every run before it. Turning one on is therefore always a
 # deliberate act, visible in the command that made the run.
 LABEL_SMOOTHING = 0.0
+LR_SCHEDULE = "constant"
 FREEZE = "none"
 WINDOW = "full"
 CHECKPOINT_NAME = "syn_ground_train.pt"
@@ -110,6 +113,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     here, and a run that has not converged measures nothing. One value cannot
     serve both. Every run prints the value it used, so the record still carries
     it.
+
+    ``--lr-schedule`` offers a schedule fixed before the run starts, and that is
+    the point of the one it offers. A schedule that lowers the rate when
+    validation stalls hands the rate to whichever set validates the run. Here
+    that set is synthetic, and its curve need not move with the real one, so the
+    source domain would be steering the step size by a signal the target does
+    not share. The cosine reads nothing from any data, which leaves the epoch to
+    be chosen afterwards, from the saved checkpoints, against whatever data the
+    choice is allowed to see.
 
     ``--num-workers`` is the exception, and worth stating plainly. It reads as a
     machine-capacity knob, but the loader seeds every worker separately and the
@@ -379,6 +391,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "which wants a larger one to converge inside the epoch budget",
     )
     parser.add_argument(
+        "--lr-schedule",
+        choices=LR_SCHEDULES,
+        default=LR_SCHEDULE,
+        help="how the step size moves over the run: constant holds --lr "
+        "throughout; cosine starts at --lr and eases it towards zero along half "
+        "a cosine, one value per epoch",
+    )
+    parser.add_argument(
+        "--cosine-epochs",
+        type=int,
+        metavar="N",
+        help="the epoch count the cosine is drawn over, --max-epochs unless "
+        "given. Set it longer to stop partway along a schedule: a run cut at "
+        "epoch E then steps exactly as the first E epochs of the full one did",
+    )
+    parser.add_argument(
         "--max-epochs",
         type=int,
         default=MAX_EPOCHS,
@@ -472,6 +500,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if arguments.clips is not None and arguments.clips < 1:
         parser.error("--clips needs at least one frame")
+    if arguments.cosine_epochs is not None:
+        if arguments.lr_schedule != "cosine":
+            parser.error(
+                "--cosine-epochs shapes the cosine and needs --lr-schedule cosine"
+            )
+        if arguments.cosine_epochs < arguments.max_epochs:
+            parser.error(
+                "--cosine-epochs cannot be shorter than --max-epochs: past its "
+                "end the cosine climbs back up"
+            )
+    # Filled in here rather than where it is used, so that a run given the
+    # length explicitly and one left to the default are recorded as the same
+    # run, which is what the check on resumed progress compares.
+    if arguments.lr_schedule == "cosine" and arguments.cosine_epochs is None:
+        arguments.cosine_epochs = arguments.max_epochs
 
     return arguments
 
@@ -497,6 +540,48 @@ def checkpoint_name(base_name: str, seed: int, epoch: int | None = None) -> str:
     name = Path(base_name)
     marks = f"_s{seed}" + (f"_e{epoch:02d}" if epoch is not None else "")
     return f"{name.stem}{marks}{name.suffix}"
+
+
+def epoch_learning_rate(
+    base: float,
+    epoch: int,
+    schedule: str = LR_SCHEDULE,
+    cosine_epochs: int | None = None,
+) -> float:
+    """The step size one epoch trains with.
+
+    One value per epoch rather than one per batch, so that the rate is a
+    function of the epoch number and nothing else. A run resumed after an
+    interruption, and a run stopped partway along a longer schedule, then step
+    through exactly the values an uninterrupted run would, and every saved
+    checkpoint sits at a known point of one schedule. The price is a staircase
+    instead of a curve, and over the epoch counts used here a step moves the
+    rate by at most a small fraction of where it started.
+
+    The cosine starts at ``base`` and follows half a cosine down, reaching half
+    of ``base`` at the middle of the schedule and nearly zero at its last epoch.
+
+    Args:
+        base: The ``--lr`` the run was given.
+        epoch: One-based epoch number.
+        schedule: One of ``LR_SCHEDULES``.
+        cosine_epochs: The epoch count the cosine is drawn over. Unused by the
+            constant schedule.
+
+    Returns:
+        The rate for that epoch.
+
+    Raises:
+        ValueError: If the schedule is not one this module defines, or the
+            cosine is asked for without its length.
+    """
+    if schedule == "constant":
+        return base
+    if schedule != "cosine":
+        raise ValueError(f"no schedule called {schedule!r}; choose from {LR_SCHEDULES}")
+    if cosine_epochs is None:
+        raise ValueError("the cosine needs the epoch count it is drawn over")
+    return base * 0.5 * (1 + math.cos(math.pi * (epoch - 1) / cosine_epochs))
 
 
 def build_loaders(
@@ -1082,6 +1167,11 @@ if __name__ == "__main__":
         f"({len(eval_manifest) / len(manifest):.1%} of frames)"
     )
     best_name = checkpoint_name(args.checkpoint_name, args.seed)
+    schedule = (
+        f"cosine over {args.cosine_epochs} epochs"
+        if args.lr_schedule == "cosine"
+        else "constant"
+    )
     print(
         f"seed {args.seed}  photometric {augmentation.photometric}  "
         f"geometric {augmentation.geometric}  "
@@ -1093,7 +1183,7 @@ if __name__ == "__main__":
         f"window {args.window} ({len(train_manifest)} training frames)  "
         f"crop {args.crop_size}  "
         f"idle {args.idle_manifest or 'off'} ({num_classes} classes)  "
-        f"lr {args.lr}  "
+        f"lr {args.lr} {schedule}  "
         f"max epochs {args.max_epochs}  "
         f"patience {args.patience}  workers {args.num_workers}  ->  "
         f"checkpoints/{best_name}"
@@ -1175,6 +1265,14 @@ if __name__ == "__main__":
         )
 
     for epoch in range(epochs_done, args.max_epochs):
+        # Set before every epoch, a resumed one included: the optimizer's saved
+        # state carries the rate of the epoch it was saved after, not this one.
+        rate = epoch_learning_rate(
+            args.lr, epoch + 1, args.lr_schedule, args.cosine_epochs
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = rate
+
         loss = train_one_epoch(
             model, train_loader, criterion, optimizer, device, frozen, args.clips
         )
