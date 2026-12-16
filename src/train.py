@@ -430,7 +430,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint-name",
         default=CHECKPOINT_NAME,
-        help="file to write under checkpoints/",
+        help="file to write under checkpoints/, in a folder of its own if the "
+        "name has one; the run's history keeps the same folder under "
+        "data/history/",
     )
     parser.add_argument(
         "--num-workers",
@@ -509,6 +511,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if arguments.clips is not None and arguments.clips < 1:
         parser.error("--clips needs at least one frame")
+    name = Path(arguments.checkpoint_name)
+    if name.is_absolute() or ".." in name.parts:
+        parser.error(
+            "--checkpoint-name is a path inside checkpoints/; a leading / or a "
+            ".. would put the run's files somewhere else"
+        )
     if arguments.cosine_epochs is not None:
         if arguments.lr_schedule != "cosine":
             parser.error(
@@ -538,17 +546,23 @@ def checkpoint_name(base_name: str, seed: int, epoch: int | None = None) -> str:
     that cannot be traced back. The epoch is zero-padded so the files sort in
     training order.
 
+    A folder in the base name stays where it is, so ``protocol/frames/lr.pt``
+    at seed 0 becomes ``protocol/frames/lr_s0.pt``. The runs of one
+    configuration then sit together, apart from everything else in
+    ``checkpoints/``, and whatever is done to the folder, from reading it whole
+    to clearing it out, cannot reach a file outside it.
+
     Args:
         base_name: The ``--checkpoint-name`` the run was given.
         seed: The repetition this run is.
         epoch: One-based epoch number, or ``None`` for the run's best weights.
 
     Returns:
-        The file name to write under ``checkpoints/``.
+        The path to write under ``checkpoints/``.
     """
     name = Path(base_name)
     marks = f"_s{seed}" + (f"_e{epoch:02d}" if epoch is not None else "")
-    return f"{name.stem}{marks}{name.suffix}"
+    return str(name.with_name(f"{name.stem}{marks}{name.suffix}"))
 
 
 def epoch_learning_rate(
@@ -1206,7 +1220,7 @@ if __name__ == "__main__":
         f"({len(eval_manifest) / len(manifest):.1%} of frames)"
     )
     best_name = checkpoint_name(args.checkpoint_name, args.seed)
-    history_path = HISTORY_DIR / f"{Path(best_name).stem}.csv"
+    history_path = HISTORY_DIR / Path(best_name).with_suffix(".csv")
     schedule = (
         f"cosine over {args.cosine_epochs} epochs"
         if args.lr_schedule == "cosine"
@@ -1295,7 +1309,9 @@ if __name__ == "__main__":
 
     # Named beside the checkpoint it belongs to, and deleted when the run ends,
     # so its presence is exactly the statement "this run was cut off".
-    progress_path = checkpoint_dir / f"{Path(best_name).stem}_progress.pt"
+    progress_path = checkpoint_dir / Path(best_name).with_name(
+        f"{Path(best_name).stem}_progress.pt"
+    )
     epochs_done = load_progress(
         progress_path, model, optimizer, stopper, drawing_sampler(train_loader), args
     )

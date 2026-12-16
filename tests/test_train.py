@@ -174,6 +174,20 @@ def test_checkpoint_name_adds_a_padded_epoch_when_given_one():
     assert checkpoint_name("es_none.pt", 2, 12) == "es_none_s2_e12.pt"
 
 
+def test_checkpoint_name_keeps_the_folder_it_was_given():
+    """The runs of one configuration sit together, apart from everything else."""
+    base = "protocol/frames/cosine_lr1e-4.pt"
+
+    assert checkpoint_name(base, 0) == "protocol/frames/cosine_lr1e-4_s0.pt"
+    assert checkpoint_name(base, 0, 5) == "protocol/frames/cosine_lr1e-4_s0_e05.pt"
+
+
+def test_a_checkpoint_name_leading_out_of_the_checkpoints_is_refused():
+    for outside in ("/tmp/run.pt", "../run.pt", "protocol/../../run.pt"):
+        with pytest.raises(SystemExit):
+            parse_args(["--checkpoint-name", outside])
+
+
 def test_checkpoint_names_of_one_grid_are_all_distinct():
     names = {
         checkpoint_name(base, seed)
