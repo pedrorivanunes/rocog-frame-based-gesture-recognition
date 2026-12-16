@@ -15,6 +15,7 @@ from evaluation import (
     parse_args,
     predict,
     probability_table,
+    results_folder,
     score_frames,
     with_neighbour_frames,
 )
@@ -26,8 +27,9 @@ def test_parse_args_leaves_the_optional_settings_alone():
         ["checkpoints/syn_ground_train.pt", "--manifest", "real_ground_test.csv"]
     )
 
-    assert args.checkpoint == Path("checkpoints/syn_ground_train.pt")
+    assert args.checkpoints == [Path("checkpoints/syn_ground_train.pt")]
     assert args.manifest == "real_ground_test.csv"
+    assert args.skip_existing is False
     assert args.validation_split is False
     assert args.adapt_bn is None
     assert args.output is None
@@ -395,3 +397,31 @@ def test_scores_come_back_in_the_order_the_manifest_lists_its_frames(tmp_path):
     assert video_ids == ["a"] * 3 + ["b"] * 3
     assert labels.tolist() == [0, 0, 0, 1, 1, 1]
     assert logits[:, 0].tolist() == sorted(logits[:, 0].tolist())
+
+
+def test_parse_args_takes_several_checkpoints_in_order():
+    epochs = [f"checkpoints/run_s0_e{epoch:02d}.pt" for epoch in (1, 2, 3)]
+
+    args = parse_args([*epochs, "--manifest", "real_ground_train.csv"])
+
+    assert args.checkpoints == [Path(epoch) for epoch in epochs]
+
+
+def test_one_table_name_for_several_checkpoints_is_refused():
+    with pytest.raises(SystemExit):
+        parse_args(
+            ["a.pt", "b.pt", "--manifest", "real_ground_train.csv", "--output", "t.csv"]
+        )
+
+
+def test_a_checkpoint_in_a_folder_keeps_the_folder_for_its_results(tmp_path):
+    checkpoints = tmp_path / "checkpoints"
+
+    folder = results_folder(checkpoints / "protocol" / "frames" / "lr_s0.pt", tmp_path)
+
+    assert folder == Path("protocol/frames")
+
+
+def test_a_checkpoint_outside_any_folder_keeps_the_results_where_they_were(tmp_path):
+    assert results_folder(tmp_path / "checkpoints" / "idle_s0.pt", tmp_path) == Path()
+    assert results_folder(tmp_path / "elsewhere" / "idle_s0.pt", tmp_path) == Path()

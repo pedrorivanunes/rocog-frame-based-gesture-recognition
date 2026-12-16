@@ -36,7 +36,11 @@ NUM_WORKERS = 12
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command line: which checkpoint to score against which frames.
+    """Parse the command line: which checkpoints to score against which frames.
+
+    Several checkpoints are scored one after another in one process, each into
+    its own table, which is how every epoch of a run gets scored without paying
+    for a fresh process and a fresh read of the manifest each time.
 
     The manifest is required rather than defaulted. The obvious default would be
     the training manifest, and scoring that without ``--validation-split`` would
@@ -48,7 +52,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         argv: Arguments to parse. ``None`` reads ``sys.argv``.
 
     Returns:
-        A namespace with ``checkpoint`` (path to the trained weights),
+        A namespace with ``checkpoints`` (paths to the trained weights, one
+        table each), ``skip_existing`` (leave a checkpoint whose table is
+        already written),
         ``manifest`` (a file name under data/manifests/), ``validation_split``
         (score only the manifest's held-out scenes, not all of it), ``adapt_bn``
         (a manifest to re-estimate the normalisation statistics on first, or
@@ -59,9 +65,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "checkpoint",
+        "checkpoints",
+        nargs="+",
         type=Path,
-        help="trained weights to score, e.g. checkpoints/syn_ground_train.pt",
+        metavar="checkpoint",
+        help="trained weights to score, e.g. checkpoints/syn_ground_train.pt; "
+        "several are scored one after another, each into its own table",
     )
     parser.add_argument(
         "--manifest",
@@ -162,7 +171,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=NUM_WORKERS,
         help="DataLoader subprocesses",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="leave a checkpoint whose table is already written, so that a "
+        "queue cut short carries on where it stopped instead of scoring again",
+    )
+    arguments = parser.parse_args(argv)
+    if arguments.output and len(arguments.checkpoints) > 1:
+        parser.error("--output names one table, and several checkpoints write several")
+    return arguments
 
 
 def feature_cube(
@@ -627,6 +645,31 @@ def score_frames(
     return logits[places], labels[places], [video_ids[place] for place in places]
 
 
+def results_folder(checkpoint: Path, root: Path = PROJECT_ROOT) -> Path:
+    """The folder a checkpoint sits in under ``checkpoints/``, for its results.
+
+    A run's tables go into the same folder under ``data/predictions/``, so two
+    configurations can name their runs alike without one table landing on the
+    other. A checkpoint directly in ``checkpoints/``, or anywhere outside it,
+    gives the empty path, and every table named before folders existed keeps
+    its name.
+
+    Args:
+        checkpoint: The weights being scored.
+        root: The project the ``checkpoints/`` folder belongs to.
+
+    Returns:
+        The folder, relative to ``checkpoints/``.
+    """
+    folder = checkpoint.resolve().parent
+    checkpoints = (root / "checkpoints").resolve()
+    return (
+        folder.relative_to(checkpoints)
+        if folder.is_relative_to(checkpoints)
+        else Path()
+    )
+
+
 if __name__ == "__main__":
     from device import describe, pick_device
     from manifest import dense_name_for, load_class_names, with_idle_class
@@ -634,10 +677,6 @@ if __name__ == "__main__":
     from splits import keep_views, split_by_scene
 
     args = parse_args()
-    print(
-        f"checkpoint {args.checkpoint}  manifest {args.manifest}"
-        f"{'  (validation split)' if args.validation_split else ''}"
-    )
 
     manifest = pd.read_csv(PROJECT_ROOT / "data/manifests" / args.manifest)
     split_name = Path(args.manifest).stem
@@ -658,64 +697,22 @@ if __name__ == "__main__":
     if args.difference_gain != 1.0:
         split_name = f"{split_name}_gain{args.difference_gain:g}"
 
+    adaptation_rows = (
+        pd.read_csv(PROJECT_ROOT / "data/manifests" / args.adapt_bn)
+        if args.adapt_bn
+        else None
+    )
     class_names = load_class_names(PROJECT_ROOT / "data" / "class_dict.json")
     device = pick_device()
     print(f"device: {describe(device)}")
 
-    scorer = load_scorer(args.checkpoint, device, args.clips)
-    model, segments = scorer.model, scorer.segments
-    # One trained with the idle class carries an output the dataset's own
-    # vocabulary has no name for, so the names follow the head.
-    if scorer.num_classes > len(class_names):
-        class_names = with_idle_class(class_names)
-
+    predictions_dir = PROJECT_ROOT / "data" / "predictions"
+    features_dir = PROJECT_ROOT / "data" / "features"
     dense = None
-    if scorer.in_channels > 3 and args.neighbour_stride:
-        dense_name = dense_name_for(args.manifest)
-        dense = pd.read_csv(PROJECT_ROOT / "data/manifests" / dense_name)
-    try:
-        manifest = with_neighbour_frames(
-            manifest,
-            scorer.in_channels,
-            args.neighbour_stride,
-            args.neighbour_anchor,
-            dense,
-        )
-    except ValueError as error:
-        raise SystemExit(
-            f"{args.checkpoint.name}: {error}; see --neighbour-stride and "
-            "--neighbour-anchor"
-        ) from None
-    if scorer.in_channels > 3:
-        if args.neighbour_anchor:
-            print("differencing against the frame scored before it")
-        else:
-            spacings = " and ".join(str(s) for s in args.neighbour_stride)
-            print(f"differencing against the frames {spacings} back")
+    count = len(args.checkpoints)
 
-    if scorer.recorded_segments is None and args.clips:
-        print(f"--clips ignored: {args.checkpoint.name} carries no shift")
-    if scorer.backbone != DEFAULT_BACKBONE:
-        print(f"backbone: {scorer.backbone}")
-    if segments is not None:
-        recorded = scorer.recorded_segments
-        direction = "from the past" if scorer.arm == "causal" else "each way"
-        print(
-            f"temporal shift: {scorer.arm}, clips of {segments}, "
-            f"1/{scorer.fold_divisor} of the channels {direction}"
-            + (f"  (trained at {recorded})" if recorded != segments else "")
-        )
-        # Only an overridden length goes into the name, and the asymmetry is the
-        # point. The recorded one needs no mark because the weights carry it, so
-        # the default table keeps the name every other cell's does and the
-        # canonical reader finds it. A length the caller chose has nothing in the
-        # file to disambiguate it, and the curve scores one checkpoint at several
-        # of them, so those must not write over each other.
-        if segments != recorded:
-            split_name = f"{split_name}_clips{segments}"
-
-    def loader_for(rows: pd.DataFrame) -> DataLoader:
-        """Serve rows the way this run's scoring pass will meet them."""
+    def loader_for(rows: pd.DataFrame, segments: int | None) -> DataLoader:
+        """Serve rows the way a scoring pass at this clip length meets them."""
         return frame_loader(
             rows,
             PROJECT_ROOT,
@@ -725,65 +722,139 @@ if __name__ == "__main__":
             args.num_workers,
         )
 
-    if args.adapt_bn:
-        adaptation_rows = pd.read_csv(PROJECT_ROOT / "data/manifests" / args.adapt_bn)
-        seen = adapt_batchnorm(model, loader_for(adaptation_rows), device)
-        transductive = args.adapt_bn == args.manifest and not args.validation_split
+    for number, checkpoint in enumerate(args.checkpoints, start=1):
         print(
-            f"batch norm re-estimated on {seen} frames from {args.adapt_bn}"
-            + ("  (transductive: the scored rows themselves)" if transductive else "")
+            (f"[{number}/{count}] " if count > 1 else "")
+            + f"checkpoint {checkpoint}  manifest {args.manifest}"
+            f"{'  (validation split)' if args.validation_split else ''}"
         )
 
-    if args.features:
-        from model import strip_head
-
-        width = strip_head(model, scorer.backbone)
-        features, _, video_ids = predict(model, loader_for(manifest), device, segments)
-        places = manifest_places(manifest, segments)
-        if places is not None:
-            features = features[places]
-            video_ids = [video_ids[place] for place in places]
-        cube, video_labels, ids = feature_cube(features, manifest, video_ids)
-
-        features_dir = PROJECT_ROOT / "data" / "features"
-        features_dir.mkdir(parents=True, exist_ok=True)
-        output = features_dir / f"{args.checkpoint.stem}__{split_name}.npz"
-        np.savez_compressed(
-            output,
-            features=cube.astype(np.float32),
-            labels=video_labels,
-            video_ids=np.array(ids),
+        scorer = load_scorer(checkpoint, device, args.clips)
+        model, segments = scorer.model, scorer.segments
+        # One trained with the idle class carries an output the dataset's own
+        # vocabulary has no name for, so the names follow the head.
+        names = (
+            with_idle_class(class_names)
+            if scorer.num_classes > len(class_names)
+            else class_names
         )
-        print(f"{cube.shape[0]} videos x {cube.shape[1]} frames x {width} features")
+
+        # Read once, by the first checkpoint that needs it: the windows do not
+        # depend on which checkpoint is looking them up.
+        if scorer.in_channels > 3 and args.neighbour_stride and dense is None:
+            dense_name = dense_name_for(args.manifest)
+            dense = pd.read_csv(PROJECT_ROOT / "data/manifests" / dense_name)
+        try:
+            rows = with_neighbour_frames(
+                manifest,
+                scorer.in_channels,
+                args.neighbour_stride,
+                args.neighbour_anchor,
+                dense if scorer.in_channels > 3 else None,
+            )
+        except ValueError as error:
+            raise SystemExit(
+                f"{checkpoint.name}: {error}; see --neighbour-stride and "
+                "--neighbour-anchor"
+            ) from None
+        if scorer.in_channels > 3:
+            if args.neighbour_anchor:
+                print("differencing against the frame scored before it")
+            else:
+                spacings = " and ".join(str(s) for s in args.neighbour_stride)
+                print(f"differencing against the frames {spacings} back")
+
+        name = split_name
+        if scorer.recorded_segments is None and args.clips:
+            print(f"--clips ignored: {checkpoint.name} carries no shift")
+        if scorer.backbone != DEFAULT_BACKBONE:
+            print(f"backbone: {scorer.backbone}")
+        if segments is not None:
+            recorded = scorer.recorded_segments
+            direction = "from the past" if scorer.arm == "causal" else "each way"
+            print(
+                f"temporal shift: {scorer.arm}, clips of {segments}, "
+                f"1/{scorer.fold_divisor} of the channels {direction}"
+                + (f"  (trained at {recorded})" if recorded != segments else "")
+            )
+            # Only an overridden length goes into the name, and the asymmetry is
+            # the point. The recorded one needs no mark because the weights carry
+            # it, so the default table keeps the name every other cell's does and
+            # the canonical reader finds it. A length the caller chose has nothing
+            # in the file to disambiguate it, and the curve scores one checkpoint
+            # at several of them, so those must not write over each other.
+            if segments != recorded:
+                name = f"{name}_clips{segments}"
+
+        # An adapted model is a different model, so its table must not land on
+        # the name the unadapted one already wrote. Where the statistics came
+        # from goes into the name too: the inductive and transductive variants
+        # differ in nothing else, and a name that hid it would let one silently
+        # overwrite the other.
+        adapted = f"_adabn_{Path(args.adapt_bn).stem}" if args.adapt_bn else ""
+        folder = results_folder(checkpoint)
+        if args.features:
+            output = features_dir / folder / f"{checkpoint.stem}__{name}.npz"
+        elif args.output:
+            output = predictions_dir / args.output
+        else:
+            output = (
+                predictions_dir / folder / f"{checkpoint.stem}{adapted}__{name}.csv"
+            )
+        if args.skip_existing and output.exists():
+            print(f"{output.relative_to(PROJECT_ROOT)} already written, skipped")
+            continue
+
+        if adaptation_rows is not None:
+            seen = adapt_batchnorm(model, loader_for(adaptation_rows, segments), device)
+            transductive = args.adapt_bn == args.manifest and not args.validation_split
+            print(
+                f"batch norm re-estimated on {seen} frames from {args.adapt_bn}"
+                + (
+                    "  (transductive: the scored rows themselves)"
+                    if transductive
+                    else ""
+                )
+            )
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+
+        if args.features:
+            from model import strip_head
+
+            width = strip_head(model, scorer.backbone)
+            features, _, video_ids = predict(
+                model, loader_for(rows, segments), device, segments
+            )
+            places = manifest_places(rows, segments)
+            if places is not None:
+                features = features[places]
+                video_ids = [video_ids[place] for place in places]
+            cube, video_labels, ids = feature_cube(features, rows, video_ids)
+            np.savez_compressed(
+                output,
+                features=cube.astype(np.float32),
+                labels=video_labels,
+                video_ids=np.array(ids),
+            )
+            print(f"{cube.shape[0]} videos x {cube.shape[1]} frames x {width} features")
+            print(f"written to {output.relative_to(PROJECT_ROOT)}")
+            continue
+
+        logits, labels, video_ids = score_frames(
+            model,
+            rows,
+            device,
+            PROJECT_ROOT,
+            args.crop_size,
+            args.difference_gain,
+            segments,
+            args.num_workers,
+        )
+        loss, accuracy = frame_metrics(logits, labels, nn.CrossEntropyLoss())
+        table = probability_table(logits, video_ids, rows, names)
+        table.to_csv(output, index=False)
+
+        print(f"scored {len(table)} frames from {table['video_id'].nunique()} videos")
+        print(f"frame loss {loss:.4f}  frame accuracy {accuracy:.1%}")
         print(f"written to {output.relative_to(PROJECT_ROOT)}")
-        raise SystemExit(0)
-
-    logits, labels, video_ids = score_frames(
-        model,
-        manifest,
-        device,
-        PROJECT_ROOT,
-        args.crop_size,
-        args.difference_gain,
-        segments,
-        args.num_workers,
-    )
-    loss, accuracy = frame_metrics(logits, labels, nn.CrossEntropyLoss())
-    table = probability_table(logits, video_ids, manifest, class_names)
-
-    predictions_dir = PROJECT_ROOT / "data" / "predictions"
-    predictions_dir.mkdir(parents=True, exist_ok=True)
-    # An adapted model is a different model, so its table must not land on the
-    # name the unadapted one already wrote. Where the statistics came from goes
-    # into the name too: the inductive and transductive variants differ in
-    # nothing else, and a name that hid it would let one silently overwrite the
-    # other.
-    adapted = f"_adabn_{Path(args.adapt_bn).stem}" if args.adapt_bn else ""
-    output = predictions_dir / (
-        args.output or f"{args.checkpoint.stem}{adapted}__{split_name}.csv"
-    )
-    table.to_csv(output, index=False)
-
-    print(f"scored {len(table)} frames from {table['video_id'].nunique()} videos")
-    print(f"frame loss {loss:.4f}  frame accuracy {accuracy:.1%}")
-    print(f"written to {output.relative_to(PROJECT_ROOT)}")
