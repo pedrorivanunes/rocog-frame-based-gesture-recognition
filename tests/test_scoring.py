@@ -130,6 +130,31 @@ def test_every_run_on_this_computer_is_scored_into_a_table(tmp_path, videos):
     assert not scored.lengths and not scored.marginals
 
 
+def test_a_protocol_run_is_not_scored_on_a_test_video(tmp_path, videos):
+    """The menu is a way to score too, so the protocol's lock holds there."""
+    entry = find("mobilenet-v3-small-frames")
+    protocol = tmp_path / "checkpoints" / "protocol"
+    save_network(protocol / f"{entry.stem}_s0.pt", entry.network)
+    rows, _ = prepare_videos(videos, NAMES, dense=False, root=tmp_path)
+    manifests = tmp_path / "data" / "manifests"
+    manifests.mkdir(parents=True)
+    pd.DataFrame({"video_id": [rows["video_id"].iloc[0]]}).to_csv(
+        manifests / "real_ground_test.csv", index=False
+    )
+
+    with pytest.raises(RuntimeError, match="final protocol"):
+        score(
+            entry,
+            rows,
+            None,
+            CPU,
+            NAMES,
+            root=tmp_path,
+            checkpoints=protocol,
+            num_workers=0,
+        )
+
+
 def test_a_shifted_network_is_scored_again_at_each_clip_length(
     tmp_path, videos, monkeypatch
 ):

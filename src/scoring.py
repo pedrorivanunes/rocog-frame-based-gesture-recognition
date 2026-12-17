@@ -35,6 +35,7 @@ from evaluation import (
     NUM_WORKERS,
     load_scorer,
     probability_table,
+    refuse_unchosen_on_test,
     score_frames,
     with_neighbour_frames,
 )
@@ -177,6 +178,7 @@ def _table(
     num_workers: int,
 ) -> pd.DataFrame:
     """One checkpoint's table on the prepared rows, at one clip length."""
+    refuse_unchosen_on_test(checkpoint, rows, root)
     scorer = load_scorer(checkpoint, device, clips)
     names = (
         with_idle_class(class_names)

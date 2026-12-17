@@ -29,6 +29,12 @@ from model import reset_shuffle, set_segments
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BATCH_SIZE = 64
 
+# The folder under checkpoints/ the final protocol's runs are written to, and the
+# manifest of the subjects its results are reported on. Every check that keeps
+# the one away from the other reads these two names.
+PROTOCOL_FOLDER = "protocol"
+REPORTED_MANIFEST = "real_ground_test.csv"
+
 # Default for the one option parse_args gives a default to. Worker count is
 # safe to vary here, unlike in training: eval_transform is deterministic, so no
 # random draw depends on how the frames were split across processes.
@@ -670,6 +676,48 @@ def results_folder(checkpoint: Path, root: Path = PROJECT_ROOT) -> Path:
     )
 
 
+def refuse_unchosen_on_test(
+    checkpoint: Path, rows: pd.DataFrame, root: Path = PROJECT_ROOT
+) -> None:
+    """Keep a run of the final protocol away from the subjects it is reported on.
+
+    The protocol chooses each configuration's rate and epoch on other data and
+    scores the choice on the test subjects once. That the choice never saw them
+    has to hold in the code rather than in the order a queue happens to run, so
+    any checkpoint under ``checkpoints/protocol/`` is refused on a row of a test
+    video. Every path that scores a checkpoint calls this first.
+
+    The rows are checked by video rather than by the name of the file they came
+    from: a manifest renamed, rescaled or assembled by hand still carries the
+    test videos' ids. Where the test manifest cannot be read, a protocol
+    checkpoint is refused anyway, since the check cannot be made.
+
+    Args:
+        checkpoint: The weights about to be scored.
+        rows: The rows they would be scored on, with a ``video_id`` column.
+        root: The project the checkpoint and the manifests belong to.
+
+    Raises:
+        RuntimeError: If a protocol checkpoint would be scored on a test video.
+        FileNotFoundError: If it is a protocol checkpoint and the test manifest
+            is missing.
+    """
+    protocol = (root / "checkpoints" / PROTOCOL_FOLDER).resolve()
+    if not checkpoint.resolve().is_relative_to(protocol):
+        return
+    reported = pd.read_csv(
+        root / "data" / "manifests" / REPORTED_MANIFEST, usecols=["video_id"]
+    )
+    found = sorted(set(rows["video_id"]) & set(reported["video_id"]))
+    if found:
+        raise RuntimeError(
+            f"{checkpoint.name} is a run of the final protocol, and {len(found)} "
+            f"of the videos to score are test videos ({found[0]} among them). "
+            "The test subjects are scored only for the runs a decision has "
+            "chosen, after the choice is made."
+        )
+
+
 if __name__ == "__main__":
     from device import describe, pick_device
     from manifest import dense_name_for, load_class_names, with_idle_class
@@ -702,6 +750,16 @@ if __name__ == "__main__":
         if args.adapt_bn
         else None
     )
+    # Every checkpoint is checked before any is scored, so that a list holding a
+    # single refused one stops at once rather than after the others' tables.
+    try:
+        for checkpoint in args.checkpoints:
+            refuse_unchosen_on_test(checkpoint, manifest)
+            if adaptation_rows is not None:
+                refuse_unchosen_on_test(checkpoint, adaptation_rows)
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+
     class_names = load_class_names(PROJECT_ROOT / "data" / "class_dict.json")
     device = pick_device()
     print(f"device: {describe(device)}")

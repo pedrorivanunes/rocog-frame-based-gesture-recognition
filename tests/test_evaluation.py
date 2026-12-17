@@ -15,6 +15,7 @@ from evaluation import (
     parse_args,
     predict,
     probability_table,
+    refuse_unchosen_on_test,
     results_folder,
     score_frames,
     with_neighbour_frames,
@@ -425,3 +426,51 @@ def test_a_checkpoint_in_a_folder_keeps_the_folder_for_its_results(tmp_path):
 def test_a_checkpoint_outside_any_folder_keeps_the_results_where_they_were(tmp_path):
     assert results_folder(tmp_path / "checkpoints" / "idle_s0.pt", tmp_path) == Path()
     assert results_folder(tmp_path / "elsewhere" / "idle_s0.pt", tmp_path) == Path()
+
+
+def write_reported(root: Path, *video_ids: str) -> None:
+    """The test subjects' manifest, holding only the column the check reads."""
+    manifests = root / "data" / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"video_id": list(video_ids)}).to_csv(
+        manifests / "real_ground_test.csv", index=False
+    )
+
+
+def test_a_protocol_run_is_refused_on_a_test_video(tmp_path):
+    write_reported(tmp_path, "S01_10m_ground_label7_start2363")
+    checkpoint = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e05.pt"
+    rows = pd.DataFrame(
+        {
+            "video_id": [
+                "S05_10m_ground_label1_start10",
+                "S01_10m_ground_label7_start2363",
+            ]
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="final protocol"):
+        refuse_unchosen_on_test(checkpoint, rows, tmp_path)
+
+
+def test_a_protocol_run_is_scored_on_the_videos_it_is_chosen_on(tmp_path):
+    write_reported(tmp_path, "S01_10m_ground_label7_start2363")
+    checkpoint = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e05.pt"
+    rows = pd.DataFrame({"video_id": ["S05_10m_ground_label1_start10"]})
+
+    refuse_unchosen_on_test(checkpoint, rows, tmp_path)
+
+
+def test_a_run_outside_the_protocol_is_never_held_back(tmp_path):
+    """No manifest is written: outside the protocol the check reads nothing."""
+    rows = pd.DataFrame({"video_id": ["S01_10m_ground_label7_start2363"]})
+
+    refuse_unchosen_on_test(tmp_path / "checkpoints" / "idle_s0.pt", rows, tmp_path)
+
+
+def test_a_protocol_run_is_refused_when_the_test_videos_cannot_be_read(tmp_path):
+    checkpoint = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e05.pt"
+    rows = pd.DataFrame({"video_id": ["S05_10m_ground_label1_start10"]})
+
+    with pytest.raises(FileNotFoundError):
+        refuse_unchosen_on_test(checkpoint, rows, tmp_path)
