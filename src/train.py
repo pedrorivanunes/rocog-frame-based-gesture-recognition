@@ -70,6 +70,8 @@ HISTORY_COLUMNS = (
     "train_loss",
     "validation_loss",
     "validation_accuracy",
+    "validation_gesture_accuracy",
+    "validation_frames",
 )
 BATCH_SIZE = 64
 FRAMES_PER_EPOCH = 8
@@ -131,6 +133,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     not share. The cosine reads nothing from any data, which leaves the epoch to
     be chosen afterwards, from the saved checkpoints, against whatever data the
     choice is allowed to see.
+
+    ``--no-validation`` is for the one run that has to see every group. A run
+    fine-tuned on the real subjects is checked by holding each subject out in
+    turn, and once that has chosen the rate and the number of epochs, the run
+    that is kept trains on all of them for exactly that many: nothing is held
+    out to validate on, nothing can stop it early, and its last epoch is what
+    it writes.
 
     ``--num-workers`` is the exception, and worth stating plainly. It reads as a
     machine-capacity knob, but the loader seeds every worker separately and the
@@ -442,6 +451,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "which frame, so hold it fixed across runs being compared.",
     )
     parser.add_argument(
+        "--no-validation",
+        action="store_true",
+        help="train on every row of the manifest for --max-epochs epochs, with "
+        "no group held out and no early stop, and write the last epoch's "
+        "weights; for the run kept after the epoch was chosen elsewhere",
+    )
+    parser.add_argument(
         "--save-every-epoch",
         action="store_true",
         help="also write one checkpoint per epoch, not only the best; for the "
@@ -511,6 +527,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if arguments.clips is not None and arguments.clips < 1:
         parser.error("--clips needs at least one frame")
+    if arguments.no_validation and arguments.validation_groups:
+        parser.error(
+            "--no-validation holds nothing out, and --validation-groups names "
+            "what to hold out"
+        )
     name = Path(arguments.checkpoint_name)
     if name.is_absolute() or ".." in name.parts:
         parser.error(
@@ -1004,6 +1025,26 @@ def load_progress(
     return saved["epochs_done"]
 
 
+def gesture_accuracy(logits: torch.Tensor, labels: torch.Tensor) -> float:
+    """Share of frames whose highest of the seven gesture outputs is the label.
+
+    A network trained with the idle class has an eighth output, and on a
+    validation set holding only gestures a frame it gives to idle is simply
+    wrong by the plain accuracy. The thesis reads a frame by its gestures
+    alone, dropping the eighth output, so a choice made against its figures
+    has to read the frames that way too.
+
+    Args:
+        logits: Scores per frame, every output the network has.
+        labels: The true gesture of each frame.
+
+    Returns:
+        The share, from 0 to 1.
+    """
+    gestures = logits[:, :NUM_CLASSES]
+    return (gestures.argmax(dim=1) == labels).float().mean().item()
+
+
 def build_criteria(label_smoothing: float) -> tuple[nn.Module, nn.Module]:
     """Build the loss training minimises and the loss validation is scored with.
 
@@ -1105,11 +1146,12 @@ if __name__ == "__main__":
     # excluding nothing.
     if args.exclude_groups:
         manifest, _ = split_by_group(manifest, args.exclude_groups)
-    train_manifest, eval_manifest = (
-        split_by_group(manifest, args.validation_groups)
-        if args.validation_groups
-        else split_by_scene(manifest)
-    )
+    if args.no_validation:
+        train_manifest, eval_manifest = manifest, manifest.iloc[:0]
+    elif args.validation_groups:
+        train_manifest, eval_manifest = split_by_group(manifest, args.validation_groups)
+    else:
+        train_manifest, eval_manifest = split_by_scene(manifest)
     # Training rows only, and after the split rather than before it. Validation
     # keeps the whole window on purpose: it is what every run recorded so far
     # was scored on, so narrowing it here would move the measurement along with
@@ -1149,7 +1191,8 @@ if __name__ == "__main__":
     in_channels = 3 * (1 + spacings) if reads_neighbours else 3
     if reads_neighbours:
         train_manifest = differenced(train_manifest, args.manifest)
-        eval_manifest = differenced(eval_manifest, args.manifest)
+        if not args.no_validation:
+            eval_manifest = differenced(eval_manifest, args.manifest)
 
     num_classes = NUM_CLASSES
     if args.idle_manifest:
@@ -1159,7 +1202,7 @@ if __name__ == "__main__":
         # training through the eighth class.
         if args.views:
             idle = keep_views(idle, args.views)
-        idle_train, _ = split_by_group(idle, held_out)
+        idle_train = idle if args.no_validation else split_by_group(idle, held_out)[0]
         # Narrowed to the videos the gesture side actually kept. Holding out
         # groups puts the two manifests on the same scenes, but --fraction and
         # --exclude-groups act on the gesture side alone, and the idle rows
@@ -1208,7 +1251,8 @@ if __name__ == "__main__":
         else ("anchor" if args.neighbour_anchor else "none")
     )
     print(
-        f"manifest {args.manifest}  validation groups: {' '.join(held_out)}  "
+        f"manifest {args.manifest}  "
+        f"validation groups: {' '.join(held_out) or 'none'}  "
         f"excluded: {excluded}  views: {views}  "
         f"differences: {spacing_names} ({in_channels} channels)"
         f"  gain: {args.difference_gain:g}"
@@ -1334,17 +1378,29 @@ if __name__ == "__main__":
             model, train_loader, criterion, optimizer, device, frozen, args.clips
         )
 
-        logits, labels, _ = predict(model, eval_loader, device, args.clips)
-        eval_loss, eval_accuracy = frame_metrics(logits, labels, validation_criterion)
+        if args.no_validation:
+            eval_loss = eval_accuracy = eval_gestures = float("nan")
+            eval_frames = 0
+            print(
+                f"epoch {epoch + 1}/{args.max_epochs}  train loss {loss:.4f}  "
+                "(no validation)"
+            )
+        else:
+            logits, labels, _ = predict(model, eval_loader, device, args.clips)
+            eval_loss, eval_accuracy = frame_metrics(
+                logits, labels, validation_criterion
+            )
+            eval_gestures = gesture_accuracy(logits, labels)
+            eval_frames = len(labels)
 
-        print(
-            f"epoch {epoch + 1}/{args.max_epochs}  train loss {loss:.4f}  "
-            f"validation loss {eval_loss:.4f}  frame accuracy {eval_accuracy:.1%}"
-        )
+            print(
+                f"epoch {epoch + 1}/{args.max_epochs}  train loss {loss:.4f}  "
+                f"validation loss {eval_loss:.4f}  frame accuracy {eval_accuracy:.1%}"
+            )
 
-        if stopper.improved(eval_loss):
-            save_atomically(model.state_dict(), checkpoint_dir / best_name)
-            print("  best so far, checkpoint written")
+            if stopper.improved(eval_loss):
+                save_atomically(model.state_dict(), checkpoint_dir / best_name)
+                print("  best so far, checkpoint written")
 
         if args.save_every_epoch:
             save_atomically(
@@ -1361,6 +1417,8 @@ if __name__ == "__main__":
                 "train_loss": loss,
                 "validation_loss": eval_loss,
                 "validation_accuracy": eval_accuracy,
+                "validation_gesture_accuracy": eval_gestures,
+                "validation_frames": eval_frames,
             },
         )
 
@@ -1380,16 +1438,24 @@ if __name__ == "__main__":
             print(f"stopped: {args.patience} epochs without improvement")
             break
     else:
-        # Reaching the cap says only that patience never ran out, and with a
-        # patience as large as the budget it never can — so the loop finishing
-        # is not evidence that the run was still gaining. Whether it was is a
-        # separate fact, and the stopper already holds it: an epoch count of
-        # zero means the last epoch was the best one seen.
-        past_best = stopper.epochs_without_improvement
-        state = (
-            "still improving" if past_best == 0 else f"{past_best} epochs past its best"
-        )
-        print(f"stopped: reached the {args.max_epochs}-epoch cap, {state}")
+        if args.no_validation:
+            # Nothing was validated, so no epoch was ever a best and nothing was
+            # written along the way: the last epoch is the run's checkpoint.
+            save_atomically(model.state_dict(), checkpoint_dir / best_name)
+            print(f"trained the {args.max_epochs} epochs asked for, the last written")
+        else:
+            # Reaching the cap says only that patience never ran out, and with a
+            # patience as large as the budget it never can — so the loop
+            # finishing is not evidence that the run was still gaining. Whether
+            # it was is a separate fact, and the stopper already holds it: an
+            # epoch count of zero means the last epoch was the best one seen.
+            past_best = stopper.epochs_without_improvement
+            state = (
+                "still improving"
+                if past_best == 0
+                else f"{past_best} epochs past its best"
+            )
+            print(f"stopped: reached the {args.max_epochs}-epoch cap, {state}")
 
     # However the loop ended, it ended: what is left on disk is the best
     # checkpoint, and progress that describes a finished run would only mislead

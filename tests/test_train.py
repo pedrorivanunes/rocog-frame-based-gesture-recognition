@@ -14,6 +14,7 @@ from train import (
     build_loaders,
     checkpoint_name,
     epoch_learning_rate,
+    gesture_accuracy,
     load_progress,
     parse_args,
     record_epoch,
@@ -286,6 +287,8 @@ def history_row(epoch: int, accuracy: float = 0.5) -> dict:
         "train_loss": 0.9,
         "validation_loss": 1.1,
         "validation_accuracy": accuracy,
+        "validation_gesture_accuracy": accuracy,
+        "validation_frames": 480,
     }
 
 
@@ -701,3 +704,27 @@ def test_the_clipped_evaluation_loader_serves_every_row_exactly_once(tmp_path):
 
     served = [position for batch in eval_loader.batch_sampler for position in batch]
     assert sorted(served) == list(range(len(eval_rows)))
+
+
+def test_the_standard_run_validates_on_what_it_holds_out():
+    assert parse_args([]).no_validation is False
+
+
+def test_holding_nothing_out_and_naming_what_to_hold_out_is_refused():
+    with pytest.raises(SystemExit):
+        parse_args(["--no-validation", "--validation-groups", "S03"])
+
+
+def test_a_frame_given_to_idle_is_read_by_its_best_gesture():
+    """The eighth output is dropped, as the thesis reads every frame."""
+    logits = torch.tensor(
+        [
+            [0.1, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 4.0],
+        ]
+    )
+    labels = torch.tensor([1, 1, 2])
+
+    assert gesture_accuracy(logits, labels) == pytest.approx(2 / 3)
+    assert (logits.argmax(dim=1) == labels).float().mean().item() == 0.0
