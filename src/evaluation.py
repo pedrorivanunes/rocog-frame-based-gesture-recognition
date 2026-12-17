@@ -684,8 +684,9 @@ def refuse_unchosen_on_test(
     The protocol chooses each configuration's rate and epoch on other data and
     scores the choice on the test subjects once. That the choice never saw them
     has to hold in the code rather than in the order a queue happens to run, so
-    any checkpoint under ``checkpoints/protocol/`` is refused on a row of a test
-    video. Every path that scores a checkpoint calls this first.
+    a checkpoint under ``checkpoints/protocol/`` is refused on a row of a test
+    video unless its configuration's decision has chosen it. Every path that
+    scores a checkpoint calls this first.
 
     The rows are checked by video rather than by the name of the file they came
     from: a manifest renamed, rescaled or assembled by hand still carries the
@@ -698,24 +699,34 @@ def refuse_unchosen_on_test(
         root: The project the checkpoint and the manifests belong to.
 
     Raises:
-        RuntimeError: If a protocol checkpoint would be scored on a test video.
+        RuntimeError: If a protocol checkpoint no decision chose would be scored
+            on a test video.
         FileNotFoundError: If it is a protocol checkpoint and the test manifest
             is missing.
     """
-    protocol = (root / "checkpoints" / PROTOCOL_FOLDER).resolve()
-    if not checkpoint.resolve().is_relative_to(protocol):
+    # Imported here because the selection reads names from this module, and
+    # only a protocol checkpoint ever needs to ask it anything.
+    from selection import chosen_checkpoints
+
+    checkpoints = (root / "checkpoints").resolve()
+    resolved = checkpoint.resolve()
+    if not resolved.is_relative_to(checkpoints / PROTOCOL_FOLDER):
         return
     reported = pd.read_csv(
         root / "data" / "manifests" / REPORTED_MANIFEST, usecols=["video_id"]
     )
     found = sorted(set(rows["video_id"]) & set(reported["video_id"]))
-    if found:
-        raise RuntimeError(
-            f"{checkpoint.name} is a run of the final protocol, and {len(found)} "
-            f"of the videos to score are test videos ({found[0]} among them). "
-            "The test subjects are scored only for the runs a decision has "
-            "chosen, after the choice is made."
-        )
+    if not found:
+        return
+    relative = resolved.relative_to(checkpoints)
+    if relative.as_posix() in chosen_checkpoints(relative.parent, root):
+        return
+    raise RuntimeError(
+        f"{checkpoint.name} is a run of the final protocol, and {len(found)} "
+        f"of the videos to score are test videos ({found[0]} among them). "
+        "The test subjects are scored only for the checkpoints a decision has "
+        "chosen, and the decision in its folder does not name this one."
+    )
 
 
 if __name__ == "__main__":

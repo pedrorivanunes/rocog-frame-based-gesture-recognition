@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import cv2
@@ -473,4 +474,45 @@ def test_a_protocol_run_is_refused_when_the_test_videos_cannot_be_read(tmp_path)
     rows = pd.DataFrame({"video_id": ["S05_10m_ground_label1_start10"]})
 
     with pytest.raises(FileNotFoundError):
+        refuse_unchosen_on_test(checkpoint, rows, tmp_path)
+
+
+CHOSEN = "protocol/frames/lr_s0_e05.pt"
+
+
+def write_decision(root: Path, folder: str, state: str, final: list[str]) -> None:
+    """A configuration's decision, holding only what the lock reads."""
+    path = root / "checkpoints" / folder / "decision.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"state": state, "final": {"synthetic": final, "real": final}})
+    )
+
+
+def test_a_protocol_run_its_decision_chose_is_scored_on_the_test(tmp_path):
+    write_reported(tmp_path, "S01_10m_ground_label7_start2363")
+    write_decision(tmp_path, "protocol/frames", "chosen", [CHOSEN])
+    checkpoint = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e05.pt"
+    rows = pd.DataFrame({"video_id": ["S01_10m_ground_label7_start2363"]})
+
+    refuse_unchosen_on_test(checkpoint, rows, tmp_path)
+
+
+def test_a_protocol_run_its_decision_left_out_stays_locked(tmp_path):
+    write_reported(tmp_path, "S01_10m_ground_label7_start2363")
+    write_decision(tmp_path, "protocol/frames", "chosen", [CHOSEN])
+    other = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e06.pt"
+    rows = pd.DataFrame({"video_id": ["S01_10m_ground_label7_start2363"]})
+
+    with pytest.raises(RuntimeError, match="does not name"):
+        refuse_unchosen_on_test(other, rows, tmp_path)
+
+
+def test_a_decision_still_asking_for_runs_unlocks_nothing(tmp_path):
+    write_reported(tmp_path, "S01_10m_ground_label7_start2363")
+    write_decision(tmp_path, "protocol/frames", "extend", [CHOSEN])
+    checkpoint = tmp_path / "checkpoints" / "protocol" / "frames" / "lr_s0_e05.pt"
+    rows = pd.DataFrame({"video_id": ["S01_10m_ground_label7_start2363"]})
+
+    with pytest.raises(RuntimeError, match="final protocol"):
         refuse_unchosen_on_test(checkpoint, rows, tmp_path)

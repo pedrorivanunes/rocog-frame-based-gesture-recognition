@@ -10,6 +10,8 @@ from selection import (
     Choice,
     border,
     checkpoint_path,
+    chosen_checkpoints,
+    final_checkpoints,
     history_path,
     next_rate,
     rate_label,
@@ -396,3 +398,32 @@ def test_the_report_says_what_each_rule_chose_and_whether_they_agree(tmp_path):
     assert "chosen by the real rule: rate 1e-4, epoch 2" in text
     assert "the two rules chose the same rate: yes" in text
     assert not (tmp_path / "checkpoints" / NAME / "decision.json").exists()
+
+
+def test_the_test_is_scored_on_each_chosen_checkpoint_once(tmp_path):
+    """Both rules chose the same setting here, so its five runs are listed once."""
+    build(tmp_path, rising, best_at_1e4_epoch_2)
+    select(NAME, tmp_path)
+
+    listed = final_checkpoints(NAME, tmp_path)
+
+    assert listed == [
+        f"checkpoints/{NAME}/constant_lr1e-4_s{seed}_e02.pt" for seed in range(5)
+    ]
+    assert chosen_checkpoints(NAME, tmp_path) == {
+        name.removeprefix("checkpoints/") for name in listed
+    }
+
+
+def test_a_configuration_not_chosen_yet_has_nothing_to_score(tmp_path):
+    def best_at_lowest_rate(schedule, rate, seed, epoch):
+        return 35 if (rate, epoch) == (1e-5, 2) else 20
+
+    build(tmp_path, rising, best_at_lowest_rate)
+    assert chosen_checkpoints(NAME, tmp_path) == set()
+
+    select(NAME, tmp_path)
+
+    assert chosen_checkpoints(NAME, tmp_path) == set()
+    with pytest.raises(RuntimeError, match="nothing to score"):
+        final_checkpoints(NAME, tmp_path)

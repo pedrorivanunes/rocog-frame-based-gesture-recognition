@@ -419,6 +419,49 @@ def real_scores(
     return scores
 
 
+def final_names(decision: Mapping | None) -> set[str]:
+    """The checkpoints a decision chose, relative to ``checkpoints/``.
+
+    None until the decision has chosen: one still asking for runs to be trained
+    names nothing, and neither does a folder without a decision.
+    """
+    if decision is None or decision["state"] != "chosen":
+        return set()
+    return {name for names in decision["final"].values() for name in names}
+
+
+def chosen_checkpoints(name: str | Path, root: Path = PROJECT_ROOT) -> set[str]:
+    """The checkpoints a configuration's decision chose, read from its folder.
+
+    This is what the lock on the test videos asks before letting a checkpoint of
+    the protocol through, so the decision file is read here and nowhere else.
+
+    Args:
+        name: The configuration's folder under ``checkpoints/``.
+        root: The project the folder belongs to.
+
+    Returns:
+        Their paths relative to ``checkpoints/``; empty if nothing is chosen.
+    """
+    path = root / "checkpoints" / name / DECISION_FILE
+    return final_names(json.loads(path.read_text()) if path.exists() else None)
+
+
+def final_checkpoints(name: str, root: Path = PROJECT_ROOT) -> list[str]:
+    """The chosen checkpoints as paths from the project root, each once, in order.
+
+    What the test is scored on: both rules' checkpoints, a checkpoint the two
+    share listed once.
+
+    Raises:
+        RuntimeError: If the configuration's decision has not chosen.
+    """
+    chosen = chosen_checkpoints(name, root)
+    if not chosen:
+        raise RuntimeError(f"{name} has no decision that chose; nothing to score")
+    return sorted(f"checkpoints/{checkpoint}" for checkpoint in chosen)
+
+
 def refuse_unaccounted_test_tables(
     grid: Grid, decision: Mapping | None, root: Path = PROJECT_ROOT
 ) -> None:
@@ -432,11 +475,7 @@ def refuse_unaccounted_test_tables(
     Raises:
         RuntimeError: If a test table belongs to no chosen checkpoint.
     """
-    allowed = set()
-    if decision is not None and decision["state"] == "chosen":
-        allowed = {
-            Path(name).stem for names in decision["final"].values() for name in names
-        }
+    allowed = {Path(name).stem for name in final_names(decision)}
     folder = root / "data" / "predictions" / grid.name
     found = sorted(
         table
@@ -726,15 +765,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "configuration",
         help=f"its folder under checkpoints/, {PROTOCOL_FOLDER}/<configuration>",
     )
-    parser.add_argument(
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
         "--report",
         action="store_true",
         help="print what would be chosen and write nothing",
+    )
+    actions.add_argument(
+        "--final",
+        action="store_true",
+        help="print the checkpoints the decision chose, one per line, for the "
+        "test to be scored on, and choose nothing",
     )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.final:
+        try:
+            print("\n".join(final_checkpoints(args.configuration)))
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from None
+        raise SystemExit(0)
     decision, table = select(args.configuration, write=not args.report)
     print(report(read_grid(args.configuration), decision, table))
