@@ -10,7 +10,11 @@ any of it ran, then choose a rate and an epoch, and they read different data:
 * the real rule reads the real training videos, scored at every epoch
   afterwards, which no run trained on.
 
-Neither reads the test videos, and a folder holding a table of them that no
+A fine-tuning on the real training videos is chosen a third way, by holding
+each subject out in turn: every video is then judged once, by runs that never
+saw it, and the setting chosen is trained again on all of them.
+
+Neither rule reads the test videos, and a folder holding a table of them that no
 decision accounts for is refused. What comes out is a decision file beside the
 checkpoints, which the later steps read to know what to train next and what
 the test may score. A decision, once made, does not move: choosing again from
@@ -237,6 +241,41 @@ def schedule_choice(choices: Mapping[str, Choice]) -> str:
     )
 
 
+def pooled_accuracy(accuracies: np.ndarray, frames: np.ndarray) -> np.ndarray:
+    """Accuracy over every held-out frame, from each fold's own accuracy.
+
+    Each subject is held out once, so the folds together judge every video
+    once. Their accuracies are weighed by how many frames each judged: the
+    subjects differ in size by a factor of three, and a plain mean would let
+    the smallest count as much as the largest.
+
+    Args:
+        accuracies: ``(folds, epochs)`` accuracy on each held-out subject.
+        frames: How many frames each fold judged.
+
+    Returns:
+        The accuracy per epoch over all of them.
+    """
+    return (accuracies * frames[:, None]).sum(axis=0) / frames.sum()
+
+
+def kfold_choice(scores: Mapping[tuple[float, int], float]) -> Choice:
+    """The fine-tuning's rate and epoch: the best accuracy over the held-out folds.
+
+    A tie goes to the earliest epoch, and a tie there to the lowest rate, the
+    one that moves the network it starts from the least.
+
+    Args:
+        scores: Accuracy over the held-out frames, in percent, by rate and
+            epoch, averaged over the runs.
+    """
+    best = max(scores.values())
+    tied = [setting for setting, value in scores.items() if value == best]
+    earliest = min(epoch for _, epoch in tied)
+    rate = min(rate for rate, epoch in tied if epoch == earliest)
+    return Choice("constant", rate, earliest, float(best))
+
+
 def border(
     choice: Choice, rates: Sequence[float], epochs: Mapping[float, int]
 ) -> Extension | None:
@@ -283,6 +322,11 @@ class Grid:
         epochs: How many epochs the runs at each rate go to.
         clip: For a network that decides per clip, the clip's length; the real
             rule then reads the clips' decisions rather than single frames.
+        kind: ``search`` for a configuration trained on the synthetic data,
+            ``kfold`` for a fine-tuning chosen by holding subjects out.
+        folds: For a fine-tuning, the subjects held out one at a time.
+        origin: For a fine-tuning, the configuration whose chosen checkpoints
+            it starts from.
     """
 
     name: str
@@ -291,6 +335,9 @@ class Grid:
     seeds: tuple[int, ...]
     epochs: Mapping[float, int]
     clip: int | None
+    kind: str = "search"
+    folds: tuple[str, ...] = ()
+    origin: str | None = None
 
 
 def read_grid(name: str, root: Path = PROJECT_ROOT) -> Grid:
@@ -300,7 +347,9 @@ def read_grid(name: str, root: Path = PROJECT_ROOT) -> Grid:
     rewritten when an extension adds rates or epochs. Its keys: ``schedules``,
     ``rates`` (labels such as ``"1e-4"``), ``seeds``, ``epochs`` (for every
     rate), ``longer`` (labels of rates trained further, and to how many epochs;
-    optional) and ``clip`` (``null`` unless the network decides per clip).
+    optional) and ``clip`` (``null`` unless the network decides per clip). A
+    fine-tuning's file says ``"kind": "kfold"`` and adds ``folds`` and
+    ``origin``; its rate stays constant, so it names no schedules.
 
     Raises:
         ValueError: If the folder is not one of the protocol's.
@@ -312,13 +361,19 @@ def read_grid(name: str, root: Path = PROJECT_ROOT) -> Grid:
     longer = {
         float(label): int(count) for label, count in data.get("longer", {}).items()
     }
+    kind = data.get("kind", "search")
     return Grid(
         name=name,
-        schedules=tuple(data["schedules"]),
+        schedules=tuple(
+            data.get("schedules", ("constant",) if kind == "kfold" else ())
+        ),
         rates=rates,
         seeds=tuple(data["seeds"]),
         epochs={rate: longer.get(rate, int(data["epochs"])) for rate in rates},
         clip=data.get("clip"),
+        kind=kind,
+        folds=tuple(data.get("folds", ())),
+        origin=data.get("origin"),
     )
 
 
@@ -462,6 +517,63 @@ def final_checkpoints(name: str, root: Path = PROJECT_ROOT) -> list[str]:
     return sorted(f"checkpoints/{checkpoint}" for checkpoint in chosen)
 
 
+def fold_history_path(
+    grid: Grid, fold: str, rate: float, seed: int, root: Path
+) -> Path:
+    """Where the history of one fold's run is: the subject held out names it."""
+    return (
+        root
+        / "data"
+        / "history"
+        / grid.name
+        / f"fold_{fold}_lr{rate_label(rate)}_s{seed}.csv"
+    )
+
+
+def final_path(grid: Grid, rate: float, seed: int) -> str:
+    """A fine-tuning's kept run, relative to ``checkpoints/``."""
+    return f"{grid.name}/final_lr{rate_label(rate)}_s{seed}.pt"
+
+
+def kfold_scores(grid: Grid, root: Path = PROJECT_ROOT) -> dict[float, np.ndarray]:
+    """Each rate's accuracy over the held-out frames per epoch, run by run.
+
+    Read from the folds' histories: each run validates on the subject it holds
+    out, over the seven gestures, and records how many frames that took.
+
+    Returns:
+        By rate, ``(seeds, epochs)`` accuracies in percent.
+
+    Raises:
+        FileNotFoundError: If a fold's history is missing.
+        ValueError: If a history does not hold exactly the epochs the
+            configuration says, or judged no frames.
+    """
+    scores = {}
+    for rate in grid.rates:
+        wanted = list(range(1, grid.epochs[rate] + 1))
+        by_seed = []
+        for seed in grid.seeds:
+            accuracies, frames = [], []
+            for fold in grid.folds:
+                path = fold_history_path(grid, fold, rate, seed, root)
+                history = pd.read_csv(path)
+                if history["epoch"].tolist() != wanted:
+                    raise ValueError(
+                        f"{path} holds epochs other than 1 to {wanted[-1]}"
+                    )
+                counts = history["validation_frames"].unique()
+                if len(counts) != 1 or counts[0] <= 0:
+                    raise ValueError(f"{path} does not judge one same set of frames")
+                accuracies.append(
+                    100 * history["validation_gesture_accuracy"].to_numpy()
+                )
+                frames.append(counts[0])
+            by_seed.append(pooled_accuracy(np.array(accuracies), np.array(frames)))
+        scores[rate] = np.array(by_seed)
+    return scores
+
+
 def refuse_unaccounted_test_tables(
     grid: Grid, decision: Mapping | None, root: Path = PROJECT_ROOT
 ) -> None:
@@ -516,6 +628,73 @@ def _extension_record(extension: Extension, rule: str) -> dict:
     }
 
 
+def decide_kfold(grid: Grid, root: Path = PROJECT_ROOT) -> tuple[dict, pd.DataFrame]:
+    """Choose a fine-tuning's rate and epoch from its folds.
+
+    The kept runs are trained afresh on every subject, so all five repetitions
+    are new, each starting from the run of the same seed that the origin's
+    synthetic rule chose.
+
+    Returns:
+        The decision, and every setting's accuracy over the held-out frames.
+
+    Raises:
+        RuntimeError: If the origin has not chosen yet.
+    """
+    origin = chosen_checkpoints(grid.origin, root)
+    if not origin:
+        raise RuntimeError(f"{grid.origin}, where {grid.name} starts, has not chosen")
+    made = json.loads((root / "checkpoints" / grid.origin / DECISION_FILE).read_text())
+    starts = made["final"]["synthetic"]
+
+    scores = kfold_scores(grid, root)
+    table = pd.DataFrame(
+        [
+            {"rate": rate_label(rate), "epoch": epoch + 1, "accuracy": value}
+            for rate, runs in scores.items()
+            for epoch, value in enumerate(runs.mean(axis=0))
+        ]
+    )
+    choice = kfold_choice(
+        {
+            (rate, epoch + 1): float(value)
+            for rate, runs in scores.items()
+            for epoch, value in enumerate(runs.mean(axis=0))
+        }
+    )
+    decision: dict = {
+        "configuration": grid.name,
+        "kind": "kfold",
+        "origin": grid.origin,
+        "state": "extend",
+    }
+    extension = border(choice, grid.rates, grid.epochs)
+    if extension is not None:
+        decision["extend"] = [_extension_record(extension, "kfold")]
+        return decision, table
+
+    seeds = (*grid.seeds, *EXTRA_SEEDS)
+    decision.update(
+        {
+            "state": "chosen",
+            "schedule": "constant",
+            "rules": {"kfold": _choice_record(choice)},
+            "train": [
+                {
+                    "schedule": "constant",
+                    "rate": rate_label(choice.rate),
+                    "seeds": list(seeds),
+                    "epochs": choice.epoch,
+                    "cosine_epochs": None,
+                    "from": starts[: len(seeds)],
+                }
+            ],
+            "final": {"kfold": [final_path(grid, choice.rate, seed) for seed in seeds]},
+        }
+    )
+    return decision, table
+
+
 def decide(grid: Grid, root: Path = PROJECT_ROOT) -> tuple[dict, pd.DataFrame]:
     """Apply both rules to a configuration's folder.
 
@@ -528,6 +707,8 @@ def decide(grid: Grid, root: Path = PROJECT_ROOT) -> tuple[dict, pd.DataFrame]:
         The decision, as the decision file holds it, and every setting's mean
         figures, as the grid file holds them.
     """
+    if grid.kind == "kfold":
+        return decide_kfold(grid, root)
     synthetic = {
         schedule: synthetic_curves(grid, schedule, root) for schedule in grid.schedules
     }
@@ -717,8 +898,27 @@ def report(grid: Grid, decision: Mapping, table: pd.DataFrame) -> str:
     Under each schedule, every rate's synthetic choice, its best epoch on the
     real training videos, and the epoch the lowest synthetic loss would have
     kept, which is the rule every run before the search stopped by. Then what
-    each rule chose, and whether the two picked the same rate.
+    each rule chose, and whether the two picked the same rate. A fine-tuning
+    shows instead each rate's best epoch over the held-out folds.
     """
+    if grid.kind == "kfold":
+        lines = [f"{grid.name}: {decision['state']}, from {grid.origin}"]
+        for rate in grid.rates:
+            at = table[table["rate"] == rate_label(rate)]
+            best = at.loc[at["accuracy"].idxmax()]
+            lines.append(
+                f"  {rate_label(rate):>6} | best epoch {int(best['epoch']):>3}"
+                f"  {best['accuracy']:6.2f}% over the held-out folds"
+            )
+        for record in decision.get("extend", []):
+            lines.append(f"  to train first: {record}")
+        if "rules" in decision:
+            choice = decision["rules"]["kfold"]
+            lines.append(
+                f"  chosen by the k-fold: rate {choice['rate']}, epoch "
+                f"{choice['epoch']} ({choice['accuracy']:.2f}%)"
+            )
+        return "\n".join(lines)
     lines = [f"{grid.name}: {decision['state']}"]
     for schedule in grid.schedules:
         rows = table[table["schedule"] == schedule]

@@ -13,7 +13,9 @@ from selection import (
     chosen_checkpoints,
     final_checkpoints,
     history_path,
+    kfold_choice,
     next_rate,
+    pooled_accuracy,
     rate_label,
     read_grid,
     real_accuracy,
@@ -427,3 +429,154 @@ def test_a_configuration_not_chosen_yet_has_nothing_to_score(tmp_path):
     assert chosen_checkpoints(NAME, tmp_path) == set()
     with pytest.raises(RuntimeError, match="nothing to score"):
         final_checkpoints(NAME, tmp_path)
+
+
+def test_the_folds_are_weighed_by_the_frames_each_one_judged():
+    accuracies = np.array([[50.0, 60.0], [100.0, 100.0]])
+
+    pooled = pooled_accuracy(accuracies, np.array([3, 1]))
+
+    assert pooled.tolist() == [62.5, 70.0]
+
+
+def test_a_fine_tuning_tie_goes_to_the_earliest_epoch_and_then_the_lowest_rate():
+    scores = {(1e-5, 3): 50.0, (1e-6, 3): 50.0, (3e-6, 4): 50.0, (3e-6, 1): 10.0}
+
+    choice = kfold_choice(scores)
+
+    assert (choice.rate, choice.epoch) == (1e-6, 3)
+
+
+ORIGIN = "protocol/origin"
+TUNED = "protocol/origin_ft"
+# Two subjects of very different size, so that weighing by frames matters.
+FOLDS = {"S01": 600, "S05": 1488}
+
+
+def write_origin(root: Path, state: str = "chosen") -> list[str]:
+    """The decision of the configuration a fine-tuning starts from."""
+    final = [f"{ORIGIN}/constant_lr1e-4_s{seed}_e05.pt" for seed in range(5)]
+    path = root / "checkpoints" / ORIGIN / "decision.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"state": state, "final": {"synthetic": final, "real": final}})
+    )
+    return final
+
+
+def build_folds(
+    root: Path,
+    accuracy: Callable[[str, float, int], float],
+    rates: tuple[float, ...] = (1e-6, 3e-6, 1e-5),
+    epochs: int = 5,
+) -> None:
+    """A fine-tuning's folder as its folds leave it: histories only.
+
+    ``accuracy`` gives the share of a held-out subject's frames a run gets right
+    at an epoch, the same for every seed.
+    """
+    folder = root / "checkpoints" / TUNED
+    folder.mkdir(parents=True)
+    (folder / "configuration.json").write_text(
+        json.dumps(
+            {
+                "kind": "kfold",
+                "origin": ORIGIN,
+                "folds": list(FOLDS),
+                "rates": [rate_label(rate) for rate in rates],
+                "seeds": [0, 1, 2],
+                "epochs": epochs,
+            }
+        )
+    )
+    for fold, frames in FOLDS.items():
+        for rate in rates:
+            for seed in (0, 1, 2):
+                path = (
+                    root
+                    / "data/history"
+                    / TUNED
+                    / f"fold_{fold}_lr{rate_label(rate)}_s{seed}.csv"
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shares = [accuracy(fold, rate, epoch) for epoch in range(1, epochs + 1)]
+                pd.DataFrame(
+                    {
+                        "epoch": range(1, epochs + 1),
+                        "lr": rate,
+                        "train_loss": 1.0,
+                        "validation_loss": 1.0,
+                        "validation_accuracy": shares,
+                        "validation_gesture_accuracy": shares,
+                        "validation_frames": frames,
+                    }
+                ).to_csv(path, index=False)
+
+
+def large_fold_decides(fold: str, rate: float, epoch: int) -> float:
+    """By frames, 3e-6 at epoch 2 wins; by a plain mean of folds, 1e-5 at 3."""
+    if (rate, epoch) == (3e-6, 2):
+        return {"S01": 0.40, "S05": 0.60}[fold]
+    if (rate, epoch) == (1e-5, 3):
+        return {"S01": 0.70, "S05": 0.45}[fold]
+    return 0.30
+
+
+def test_a_fine_tuning_is_chosen_over_every_held_out_frame(tmp_path):
+    starts = write_origin(tmp_path)
+    build_folds(tmp_path, large_fold_decides)
+
+    decision, _ = select(TUNED, tmp_path)
+
+    assert decision["state"] == "chosen"
+    assert decision["rules"]["kfold"]["rate"] == "3e-6"
+    assert decision["rules"]["kfold"]["epoch"] == 2
+    assert decision["train"] == [
+        {
+            "schedule": "constant",
+            "rate": "3e-6",
+            "seeds": [0, 1, 2, 3, 4],
+            "epochs": 2,
+            "cosine_epochs": None,
+            "from": starts,
+        }
+    ]
+    kept = [f"{TUNED}/final_lr3e-6_s{seed}.pt" for seed in range(5)]
+    assert decision["final"] == {"kfold": kept}
+    assert chosen_checkpoints(TUNED, tmp_path) == set(kept)
+
+
+def test_a_fine_tuning_best_at_its_last_epoch_trains_further(tmp_path):
+    def still_rising_at_3e6(fold, rate, epoch):
+        return 0.1 * epoch if rate == 3e-6 else 0.2
+
+    write_origin(tmp_path)
+    build_folds(tmp_path, still_rising_at_3e6)
+
+    decision, _ = select(TUNED, tmp_path)
+
+    assert decision["state"] == "extend"
+    (asked,) = decision["extend"]
+    assert (asked["asked_by"], asked["rates"], asked["longer"]) == (
+        "kfold",
+        [],
+        ["3e-6", 15],
+    )
+
+
+def test_a_fine_tuning_waits_for_its_origin_to_choose(tmp_path):
+    write_origin(tmp_path, state="extend")
+    build_folds(tmp_path, large_fold_decides)
+
+    with pytest.raises(RuntimeError, match="has not chosen"):
+        select(TUNED, tmp_path)
+
+
+def test_the_fine_tuning_report_says_what_the_folds_chose(tmp_path):
+    write_origin(tmp_path)
+    build_folds(tmp_path, large_fold_decides)
+    decision, table = select(TUNED, tmp_path, write=False)
+
+    text = report(read_grid(TUNED, tmp_path), decision, table)
+
+    assert "chosen by the k-fold: rate 3e-6, epoch 2" in text
