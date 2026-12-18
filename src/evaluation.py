@@ -375,6 +375,30 @@ def probability_table(
     return table
 
 
+def write_table(table: pd.DataFrame, path: Path) -> None:
+    """Write a table so that a pass stopped partway cannot leave half of one.
+
+    A table is only ever found by its name. ``--skip-existing`` takes one that
+    exists as finished, and choosing a rate and an epoch reads every row it
+    holds as all the rows there are. A pass cut while writing would leave the
+    right name over part of the rows, and both would carry on from it without a
+    word, the choice from a figure measured on a fraction of the videos. A queue
+    that is stopped every morning makes that cut routine rather than rare.
+
+    Writing beside the name and renaming once the file is complete makes the
+    swap atomic: the name holds the whole table or nothing, and a pass that was
+    cut is simply done again.
+
+    Args:
+        table: What to write, without its index.
+        path: Where it belongs. Its folder is created if missing.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    beside = path.with_suffix(".partial")
+    table.to_csv(beside, index=False)
+    beside.replace(path)
+
+
 class Scorer(NamedTuple):
     """A trained network rebuilt from its checkpoint, and what the file said of it.
 
@@ -922,7 +946,7 @@ if __name__ == "__main__":
         )
         loss, accuracy = frame_metrics(logits, labels, nn.CrossEntropyLoss())
         table = probability_table(logits, video_ids, rows, names)
-        table.to_csv(output, index=False)
+        write_table(table, output)
 
         print(f"scored {len(table)} frames from {table['video_id'].nunique()} videos")
         print(f"frame loss {loss:.4f}  frame accuracy {accuracy:.1%}")

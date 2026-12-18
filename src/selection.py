@@ -42,7 +42,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from evaluation import PROTOCOL_FOLDER
+from evaluation import PROTOCOL_FOLDER, write_table
 from readings import (
     TEST_SPLIT,
     TRAIN_SPLIT,
@@ -882,7 +882,7 @@ def select(
     if write:
         decision["written"] = datetime.now().isoformat(timespec="seconds")
         folder.mkdir(parents=True, exist_ok=True)
-        table.to_csv(folder / GRID_FILE, index=False)
+        write_table(table, folder / GRID_FILE)
         beside = decision_file.with_suffix(".partial")
         beside.write_text(json.dumps(decision, indent=2) + "\n")
         beside.replace(decision_file)

@@ -20,6 +20,7 @@ from evaluation import (
     results_folder,
     score_frames,
     with_neighbour_frames,
+    write_table,
 )
 from model import build_model, insert_temporal_shift, load_shifted, set_segments
 
@@ -427,6 +428,41 @@ def test_a_checkpoint_in_a_folder_keeps_the_folder_for_its_results(tmp_path):
 def test_a_checkpoint_outside_any_folder_keeps_the_results_where_they_were(tmp_path):
     assert results_folder(tmp_path / "checkpoints" / "idle_s0.pt", tmp_path) == Path()
     assert results_folder(tmp_path / "elsewhere" / "idle_s0.pt", tmp_path) == Path()
+
+
+def scores(videos: int) -> pd.DataFrame:
+    """A table shaped like a scoring pass's, one frame per video."""
+    return pd.DataFrame(
+        {
+            "video_id": [f"video_{number}" for number in range(videos)],
+            "label": [number % 7 for number in range(videos)],
+            "p_Advance": [0.5] * videos,
+        }
+    )
+
+
+def test_a_table_is_written_whole_under_its_name(tmp_path):
+    path = tmp_path / "protocol" / "frames" / "lr_s0_e01__real_ground_train.csv"
+
+    write_table(scores(100), path)
+
+    pd.testing.assert_frame_equal(pd.read_csv(path), scores(100))
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_a_table_cut_while_written_leaves_nothing_under_its_name(tmp_path, monkeypatch):
+    """What --skip-existing and the choice would otherwise take as finished."""
+    path = tmp_path / "lr_s0_e01__real_ground_train.csv"
+
+    def cut_short(table, target, **options):
+        Path(target).write_text("video_id,label,p_Advance\nvideo_0,0,0.5\nvid")
+        raise OSError("stopped partway")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", cut_short)
+    with pytest.raises(OSError, match="stopped partway"):
+        write_table(scores(100), path)
+
+    assert not path.exists()
 
 
 def write_reported(root: Path, *video_ids: str) -> None:
