@@ -1,3 +1,7 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import pandas as pd
 import pytest
 import torch
@@ -792,3 +796,27 @@ def test_a_frame_given_to_idle_is_read_by_its_best_gesture():
 
     assert gesture_accuracy(logits, labels) == pytest.approx(2 / 3)
     assert (logits.argmax(dim=1) == labels).float().mean().item() == 0.0
+
+
+def test_leaving_at_once_keeps_what_was_printed_and_reports_success():
+    """Leaving skips the shutdown that empties the console, so it empties it first.
+
+    The output goes to a pipe, as it does to a queue's log, where it waits in a
+    buffer instead of being written line by line.
+    """
+    source = Path(__file__).resolve().parents[1] / "src"
+    script = (
+        f"import sys; sys.path.insert(0, {str(source)!r}); import train; "
+        "print('last line', end=''); train.exit_without_waiting(); "
+        "print('never reached')"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "last line"

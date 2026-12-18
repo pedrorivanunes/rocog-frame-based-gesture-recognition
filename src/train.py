@@ -8,6 +8,8 @@ accuracy are kept in a history file beside the run's other results.
 
 import argparse
 import math
+import os
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -1148,6 +1150,29 @@ def train_one_epoch(
     return running_loss / len(loader)
 
 
+def exit_without_waiting() -> None:
+    """End the process at once, with everything it writes already on disk.
+
+    The training and validation loaders keep their worker processes alive from
+    one epoch to the next. When the interpreter shuts down it joins each of
+    them in turn, giving every worker that does not stop on its own up to five
+    seconds before killing it, and these workers do not stop on their own: a
+    run sat idle for the sum of those waits after its last line, on a GPU the
+    next run in a queue could have been using.
+
+    ``os._exit`` leaves without that shutdown. The workers find their parent
+    gone and stop by themselves a few seconds later, without holding anything
+    up. Everything else the shutdown would have done is skipped as well, so
+    this is the run's very last call, after every checkpoint, table and progress
+    file has been written and closed. What it still does is flush the console:
+    sent to a file, the last lines sit in a buffer the shutdown would have
+    emptied.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 if __name__ == "__main__":
     args = parse_args()
 
@@ -1493,3 +1518,5 @@ if __name__ == "__main__":
         )
     else:
         progress_path.unlink(missing_ok=True)
+
+    exit_without_waiting()
