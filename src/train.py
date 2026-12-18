@@ -193,8 +193,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ``photometric``, ``geometric``, ``background``, ``gamma_shift``,
         ``label_smoothing``, ``freeze``, ``texture``, ``texture_fill``,
         ``window``, ``lr``,
-        ``max_epochs``, ``patience``, ``checkpoint_name``, ``num_workers`` and
-        ``save_every_epoch``.
+        ``max_epochs``, ``patience``, ``checkpoint_name``, ``num_workers``,
+        ``save_every_epoch`` and ``keep_progress``.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     neighbours = parser.add_mutually_exclusive_group()
@@ -458,6 +458,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "weights; for the run kept after the epoch was chosen elsewhere",
     )
     parser.add_argument(
+        "--keep-progress",
+        action="store_true",
+        help="keep what the run needs to carry on after its last epoch, so that "
+        "the same command with a larger --max-epochs continues it rather than "
+        "starting over; for a search whose best epoch may turn out to be its "
+        "last. Needs a patience the epoch budget never reaches",
+    )
+    parser.add_argument(
         "--save-every-epoch",
         action="store_true",
         help="also write one checkpoint per epoch, not only the best; for the "
@@ -531,6 +539,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "--no-validation holds nothing out, and --validation-groups names "
             "what to hold out"
+        )
+    if arguments.keep_progress and arguments.patience < arguments.max_epochs:
+        parser.error(
+            "--keep-progress keeps a run to be continued, and a patience below "
+            "--max-epochs can stop it early: continuing it would then train past "
+            "a stop as though the budget had run out"
         )
     name = Path(arguments.checkpoint_name)
     if name.is_absolute() or ".." in name.parts:
@@ -863,9 +877,13 @@ class EarlyStopping:
 
 
 # Options a resumed run may differ in without describing a different run. The
-# worker count is machine bookkeeping; everything else defines the experiment,
-# so a change in any of it means the saved progress belongs to another run.
-INCIDENTAL_OPTIONS = {"num_workers"}
+# worker count is machine bookkeeping. The epoch cap says where a run stops, not
+# how it trains: the rate of every epoch is fixed by the schedule and, for the
+# cosine, by the length it is drawn over, which stays part of the run. So a run
+# may be carried further than it was first asked to go. Everything else defines
+# the experiment, so a change in any of it means the saved progress belongs to
+# another run.
+INCIDENTAL_OPTIONS = {"num_workers", "max_epochs"}
 
 
 def save_atomically(state: dict, path: Path) -> None:
@@ -997,8 +1015,9 @@ def load_progress(
 
     Raises:
         RuntimeError: If the saved progress was written by a run configured
-            differently. Carrying on regardless would train one configuration
-            on top of another and report the result as either.
+            differently, or has already gone past the epochs now asked for.
+            Carrying on regardless would train one configuration on top of
+            another and report the result as either.
     """
     if not path.exists():
         return 0
@@ -1014,6 +1033,12 @@ def load_progress(
         raise RuntimeError(
             f"{path.name} was written by a run with a different "
             f"{', '.join(differences)}. Delete it to start this one over."
+        )
+
+    if saved["epochs_done"] > arguments.max_epochs:
+        raise RuntimeError(
+            f"{path.name} has {saved['epochs_done']} epochs done, past the "
+            f"{arguments.max_epochs} asked for; a run is carried further, never back"
         )
 
     model.load_state_dict(saved["model"])
@@ -1459,5 +1484,12 @@ if __name__ == "__main__":
 
     # However the loop ended, it ended: what is left on disk is the best
     # checkpoint, and progress that describes a finished run would only mislead
-    # the next one launched under the same name.
-    progress_path.unlink(missing_ok=True)
+    # the next one launched under the same name. Unless it was asked to be kept:
+    # then it is what lets the same run go on to more epochs.
+    if args.keep_progress:
+        print(
+            f"progress kept in {progress_path.relative_to(PROJECT_ROOT)}: the same "
+            "command with a larger --max-epochs carries this run on"
+        )
+    else:
+        progress_path.unlink(missing_ok=True)

@@ -607,6 +607,70 @@ def test_a_different_worker_count_is_not_a_different_run(tmp_path):
     assert done == 3
 
 
+SEARCH_RUN = ["--patience", "1000", "--keep-progress", "--save-every-epoch"]
+
+
+def test_a_run_lets_its_progress_go_unless_asked_to_keep_it():
+    assert parse_args([]).keep_progress is False
+    assert parse_args([*SEARCH_RUN, "--max-epochs", "20"]).keep_progress is True
+
+
+def test_keeping_progress_with_a_patience_that_can_stop_the_run_is_refused():
+    """Continuing a run stopped early would train past the stop as if by budget."""
+    with pytest.raises(SystemExit):
+        parse_args(["--keep-progress", "--max-epochs", "20", "--patience", "3"])
+
+
+def test_a_kept_run_carries_on_to_more_epochs_than_it_first_asked_for(tmp_path):
+    path = tmp_path / "run_progress.pt"
+    model, optimizer, stopper, sampler = resumable()
+    first = parse_args([*SEARCH_RUN, "--max-epochs", "20"])
+    save_progress(path, 20, model, optimizer, stopper, sampler, first)
+
+    longer = parse_args([*SEARCH_RUN, "--max-epochs", "30"])
+    done = load_progress(path, model, optimizer, stopper, sampler, longer)
+
+    assert done == 20
+
+
+def test_progress_past_the_epochs_now_asked_for_is_refused(tmp_path):
+    """A run is carried further, never back: its later checkpoints would linger."""
+    path = tmp_path / "run_progress.pt"
+    model, optimizer, stopper, sampler = resumable()
+    first = parse_args([*SEARCH_RUN, "--max-epochs", "20"])
+    save_progress(path, 20, model, optimizer, stopper, sampler, first)
+
+    shorter = parse_args([*SEARCH_RUN, "--max-epochs", "10"])
+    with pytest.raises(RuntimeError, match="past the 10"):
+        load_progress(path, model, optimizer, stopper, sampler, shorter)
+
+
+def test_a_cosine_drawn_over_more_epochs_is_another_run(tmp_path):
+    """Its rate at every epoch differs, so it cannot carry on from the shorter one."""
+    path = tmp_path / "run_progress.pt"
+    model, optimizer, stopper, sampler = resumable()
+    cosine = [*SEARCH_RUN, "--lr-schedule", "cosine"]
+    save_progress(
+        path,
+        20,
+        model,
+        optimizer,
+        stopper,
+        sampler,
+        parse_args([*cosine, "--max-epochs", "20"]),
+    )
+
+    with pytest.raises(RuntimeError, match="different .*cosine_epochs"):
+        load_progress(
+            path,
+            model,
+            optimizer,
+            stopper,
+            sampler,
+            parse_args([*cosine, "--max-epochs", "30"]),
+        )
+
+
 def test_parse_args_takes_a_checkpoint_to_start_from():
     """Fine-tuning is the one regime that does not begin at ImageNet."""
     args = parse_args(["--initial-weights", "checkpoints/idle_s0.pt"])
