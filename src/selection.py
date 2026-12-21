@@ -1,8 +1,8 @@
 """Choose each configuration's rate and epoch from the data allowed to choose them.
 
 Every configuration of the final protocol is trained at several learning rates,
-a few runs each, with a checkpoint kept at every epoch. Two rules, fixed before
-any of it ran, then choose a rate and an epoch, and they read different data:
+a few runs each, with a checkpoint kept at every epoch. Two rules then choose a
+rate and an epoch, and they read different data:
 
 * the synthetic rule reads only the held-out synthetic scenes each run measured
   as it trained, so what it picks owes nothing to a real label and can stand
@@ -53,8 +53,8 @@ from readings import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-# A rate's synthetic accuracy counts as saturated at the first epoch that the
-# next one improves by less than this many points.
+# A rate's synthetic accuracy counts as saturated at the first epoch that no
+# later one improves on by this many points or more.
 SATURATION = 0.5
 # Where the project trained everything before any search. A tie between rates
 # falls towards it, so that a choice the numbers cannot make keeps to the
@@ -155,21 +155,28 @@ class Extension:
 
 
 def saturation_epoch(curve: Sequence[float], threshold: float = SATURATION) -> int:
-    """The first epoch the next one improves by less than ``threshold``.
+    """The first epoch no later one improves on by ``threshold`` or more.
 
     A run keeps learning the synthetic task long after what it learns stops
     helping elsewhere, so the epoch the synthetic task stops paying is taken as
     the place to stop, without reading anything but the synthetic curve.
+
+    Stopping paying is read against every later epoch, not the next one alone.
+    A rate that decays slowly leaves the curve rising by small steps, with a
+    pause or a dip along the way, and a single small step can come several
+    points before the curve levels off: what is asked is whether anything still
+    to come is worth the threshold.
 
     Args:
         curve: Accuracy per epoch, in percent, epoch 1 first.
         threshold: The smallest gain, in points, that still counts as rising.
 
     Returns:
-        The one-based epoch, or the last one if the curve never stops rising.
+        The one-based epoch, or the last one if every earlier epoch is still
+        followed by a gain worth the threshold.
     """
     for epoch in range(1, len(curve)):
-        if curve[epoch] - curve[epoch - 1] < threshold:
+        if max(curve[epoch:]) - curve[epoch - 1] < threshold:
             return epoch
     return len(curve)
 

@@ -66,8 +66,20 @@ def test_the_grid_goes_one_step_past_either_end():
     assert next_rate(3e-4, 1) == 1e-3
 
 
-def test_saturation_is_the_first_epoch_the_next_one_adds_too_little_to():
-    assert saturation_epoch([60, 65, 68, 68.3, 70]) == 3
+def test_saturation_is_the_first_epoch_nothing_later_adds_enough_to():
+    assert saturation_epoch([60, 65, 68, 68.3, 68.2]) == 3
+
+
+def test_a_small_step_the_curve_climbs_on_from_is_not_saturation():
+    assert saturation_epoch([60, 65, 65.2, 68, 68.1]) == 4
+
+
+def test_a_dip_the_curve_climbs_out_of_is_not_saturation():
+    assert saturation_epoch([60, 70, 69, 72, 72.2]) == 4
+
+
+def test_small_steps_that_add_up_to_the_threshold_still_count_as_rising():
+    assert saturation_epoch([60, 70, 70.3, 70.6, 70.4]) == 3
 
 
 def test_a_curve_that_keeps_rising_saturates_only_at_its_last_epoch():
@@ -75,12 +87,12 @@ def test_a_curve_that_keeps_rising_saturates_only_at_its_last_epoch():
 
 
 def test_the_synthetic_rule_compares_rates_where_each_one_saturates():
-    """A rate that climbs again after saturating is judged where it stopped."""
-    curves = {1e-4: [60, 70, 80, 80.1], 3e-4: [70, 75, 75.2, 90]}
+    """A rate is judged where it saturated, not at the best epoch after that."""
+    curves = {1e-4: [60, 70, 80, 80.1], 3e-4: [70, 75, 80.05, 80.08]}
 
     choice = synthetic_choice("constant", curves)
 
-    assert (choice.rate, choice.epoch, choice.accuracy) == (1e-4, 3, 80)
+    assert (choice.rate, choice.epoch, choice.accuracy) == (3e-4, 3, 80.05)
 
 
 def test_a_synthetic_tie_goes_to_the_rate_nearest_the_reference():
