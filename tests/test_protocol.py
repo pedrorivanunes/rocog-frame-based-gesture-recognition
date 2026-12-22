@@ -27,6 +27,7 @@ from protocol import (
     Search,
     Stopped,
     Train,
+    aside,
     check_record,
     configuration_record,
     drive,
@@ -37,8 +38,10 @@ from protocol import (
     pilot,
     pilot_timing,
     run_state,
+    set_aside,
     stale_files,
     status,
+    superseded,
     write_record,
 )
 
@@ -612,6 +615,83 @@ def test_a_fine_tuning_waits_for_its_origin_then_chooses_by_its_folds(tmp_path):
         for seed in range(5)
         for split in ("syn_ground_train_validation", "real_ground_test")
     )
+
+
+def first_small_step(curve, threshold=selection.SATURATION):
+    """Saturation read from the next step alone, as an earlier rule read it."""
+    for epoch in range(1, len(curve)):
+        if curve[epoch] - curve[epoch - 1] < threshold:
+            return epoch
+    return len(curve)
+
+
+def pausing(schedule: str, rate: float, epoch: int) -> float:
+    """Pauses after epoch 1 and climbs again at 3; highest at 1e-4 and constant."""
+    top = (0.80 if rate == 1e-4 else 0.70) - (0.05 if schedule == "cosine" else 0)
+    return top + {1: -0.100, 2: -0.098, 3: 0.0, 4: 0.001}[epoch]
+
+
+def test_a_decision_the_rules_no_longer_make_is_set_aside_and_made_again(
+    tmp_path, monkeypatch
+):
+    entries = (STAGE, SPACINGS, TUNING)
+    with monkeypatch.context() as earlier:
+        earlier.setattr(selection, "saturation_epoch", first_small_step)
+        for entry in entries:
+            drive(entry, tmp_path, Laboratory(tmp_path, pausing), say=lambda _: None)
+    assert decision_of(SPACINGS, tmp_path)["rules"]["synthetic"]["epoch"] == 1
+
+    set_aside(aside(superseded(entries, tmp_path), "earlier"), tmp_path)
+    for entry in entries:
+        drive(entry, tmp_path, Laboratory(tmp_path, pausing), say=lambda _: None)
+
+    assert decision_of(SPACINGS, tmp_path)["rules"]["synthetic"]["epoch"] == 3
+    kept = tmp_path / "checkpoints" / "_superseded" / "earlier"
+    before = json.loads((kept / SPACINGS.folder / "decision.json").read_text())
+    assert before["rules"]["synthetic"]["epoch"] == 1
+    assert (kept / TUNING.folder / "decision.json").exists()
+    origin = decision_of(SPACINGS, tmp_path)["final"]["synthetic"]
+    assert decision_of(TUNING, tmp_path)["train"][0]["from"] == origin
+    tables = tmp_path / "data/predictions" / SPACINGS.folder
+    chosen = selection.final_checkpoints(SPACINGS.folder, tmp_path)
+    assert sorted(
+        table.name.split("__")[0] for table in tables.glob("*__real_ground_test.csv")
+    ) == sorted(Path(name).stem for name in chosen)
+    earlier_tables = tmp_path / "data/predictions/_superseded/earlier" / SPACINGS.folder
+    assert len(list(earlier_tables.glob("*__real_ground_test.csv"))) == 10
+    assert superseded(entries, tmp_path) == []
+
+
+def test_a_decision_the_rules_still_make_stays_where_it_is(tmp_path):
+    drive(STAGE, tmp_path, Laboratory(tmp_path), say=lambda _: None)
+
+    assert superseded((STAGE,), tmp_path) == []
+
+
+def test_setting_aside_moves_nothing_if_anything_is_in_the_way(tmp_path):
+    paths = [
+        Path("checkpoints/protocol/a/decision.json"),
+        Path("data/predictions/protocol/a/x__real_ground_test.csv"),
+    ]
+    for path in paths:
+        touch(tmp_path / path)
+    moves = aside(paths, "earlier")
+    assert moves[1][1] == Path(
+        "data/predictions/_superseded/earlier/protocol/a/x__real_ground_test.csv"
+    )
+    touch(tmp_path / moves[1][1])
+
+    with pytest.raises(FileExistsError, match="nothing was moved"):
+        set_aside(moves, tmp_path)
+    assert all((tmp_path / path).exists() for path in paths)
+
+
+def test_setting_aside_looks_at_every_configuration_under_a_plain_name():
+    with pytest.raises(SystemExit):
+        parse_args(["--set-aside", "earlier", "--only", "resnet18-frames"])
+    with pytest.raises(SystemExit):
+        parse_args(["--set-aside", "../elsewhere"])
+    assert parse_args(["--set-aside", "earlier", "--dry-run"]).dry_run
 
 
 def test_a_step_that_changes_nothing_stops_the_queue(tmp_path):

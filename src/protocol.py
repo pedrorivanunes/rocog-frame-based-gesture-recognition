@@ -29,6 +29,7 @@ Run from the project root::
     python src/protocol.py --dry-run     # what would run next, touching nothing
     python src/protocol.py --only resnet18-spacings
     python src/protocol.py --pilot       # the short check before the real runs
+    python src/protocol.py --set-aside LABEL [--dry-run]   # after a rule changed
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ from readings import TEST_SPLIT, TRAIN_SPLIT
 from selection import (
     CONFIGURATION_FILE,
     DECISION_FILE,
+    GRID_FILE,
     Grid,
     checkpoint_path,
     final_path,
@@ -942,6 +944,107 @@ def drive(
     say(f"### {entry.key}: done")
 
 
+# --- Setting aside a decision the rules no longer make ------------------------
+
+# Where a decision the rules would no longer make is moved, with what was made
+# because of it, so that its configuration chooses again from the same runs. A
+# folder of this name sits in each place a configuration keeps files, and under
+# it one folder per setting aside, under a name given when it is done.
+SUPERSEDED = "_superseded"
+# The places a configuration keeps files, relative to the project.
+KEPT = ("checkpoints", "data/history", "data/predictions", "logs/runs")
+
+
+def choosing_again(folder: str, root: Path) -> tuple[dict, dict] | None:
+    """A configuration's decision, beside what the rules decide now from its runs.
+
+    ``None`` for one that has not chosen: a decision that only asks for runs is
+    replaced by the next choice in any case.
+    """
+    made = read_decision(folder, root)
+    if made is None or made["state"] != "chosen":
+        return None
+    again, _ = selection.decide(read_grid(folder, root), root)
+    return made, again
+
+
+def start_moved(entry: Entry, root: Path) -> bool:
+    """Whether a fine-tuning's origin would now choose other runs to start from."""
+    pair = choosing_again(f"{PROTOCOL_FOLDER}/{entry.origin}", root)
+    if pair is None:
+        return False
+    made, again = pair
+    return (
+        again["state"] != "chosen"
+        or again["final"]["synthetic"] != made["final"]["synthetic"]
+    )
+
+
+def superseded(entries: Sequence[Entry], root: Path) -> list[Path]:
+    """What has to move for every configuration to stand on today's rules.
+
+    A configuration whose decision the rules no longer reach loses it, with the
+    grid file written beside it and every test table, which were all scored
+    because of it; its runs stay, and it chooses again from them. A fine-tuning
+    whose origin would start it from other runs loses everything, since every
+    one of its runs started from the old ones.
+
+    Fine-tunings are looked at first, so that a setting aside cut short and run
+    again still finds the origin decisions that say which ones to move.
+
+    Returns:
+        The paths to move, relative to the project.
+    """
+    paths: list[Path] = []
+    for entry in sorted(entries, key=lambda entry: not entry.fine_tuning):
+        if entry.fine_tuning and start_moved(entry, root):
+            paths += [
+                Path(place) / entry.folder
+                for place in KEPT
+                if (root / place / entry.folder).exists()
+            ]
+            continue
+        pair = choosing_again(entry.folder, root)
+        if pair is None or selection.same_choice(*pair):
+            continue
+        checkpoints = Path("checkpoints") / entry.folder
+        tables = Path("data/predictions") / entry.folder
+        paths += [
+            checkpoints / name
+            for name in (DECISION_FILE, GRID_FILE)
+            if (root / checkpoints / name).exists()
+        ]
+        paths += sorted(
+            table.relative_to(root)
+            for table in (root / tables).glob(f"*__{TEST_SPLIT}*.csv")
+        )
+    return paths
+
+
+def aside(paths: Sequence[Path], label: str) -> list[tuple[Path, Path]]:
+    """Where each path goes: its place's superseded folder, then the same path."""
+    moves = []
+    for path in paths:
+        place = next(Path(place) for place in KEPT if path.is_relative_to(Path(place)))
+        moves.append((path, place / SUPERSEDED / label / path.relative_to(place)))
+    return moves
+
+
+def set_aside(moves: Sequence[tuple[Path, Path]], root: Path) -> None:
+    """Make the moves, each a rename, so a folder of weights goes whole and at once.
+
+    Raises:
+        FileExistsError: If anything is already where a move would put it;
+            then nothing moves.
+    """
+    taken = [target for _, target in moves if (root / target).exists()]
+    if taken:
+        raise FileExistsError(f"{taken[0]} is already there; nothing was moved")
+    for path, target in moves:
+        (root / target).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).rename(root / target)
+
+
 # --- Where things stand ---------------------------------------------------------
 
 
@@ -1130,7 +1233,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="the short check before the real runs, in folders of its own",
     )
+    parser.add_argument(
+        "--set-aside",
+        metavar="LABEL",
+        help="move every decision the rules would no longer make, and what was "
+        "made because of it, under _superseded/LABEL; with --dry-run, only say "
+        "what would move. Only while the queue is stopped",
+    )
     arguments = parser.parse_args(argv)
+    if arguments.set_aside is not None:
+        if arguments.only or arguments.status or arguments.pilot:
+            parser.error(
+                "--set-aside looks at every configuration; only --dry-run goes with it"
+            )
+        if (
+            arguments.set_aside in ("", ".", "..")
+            or Path(arguments.set_aside).name != arguments.set_aside
+        ):
+            parser.error(f"{arguments.set_aside!r} is not a folder name")
     if arguments.only is not None:
         try:
             find(arguments.only)
@@ -1145,6 +1265,18 @@ def main(argv: list[str] | None = None) -> int:
     entries = [find(arguments.only)] if arguments.only else list(ENTRIES)
     if arguments.pilot:
         pilot()
+        return 0
+    if arguments.set_aside is not None:
+        moves = aside(superseded(ENTRIES, PROJECT_ROOT), arguments.set_aside)
+        if not moves:
+            print("every decision is one the rules make today: nothing to set aside")
+            return 0
+        verb = "would move" if arguments.dry_run else "moving"
+        for path, target in moves:
+            print(f"{verb} {path} to {target}")
+        if not arguments.dry_run:
+            set_aside(moves, PROJECT_ROOT)
+            print(f"{len(moves)} moved")
         return 0
     if arguments.status:
         for entry in entries:
